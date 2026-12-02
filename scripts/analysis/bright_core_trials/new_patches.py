@@ -56,7 +56,7 @@ def locations(sci, w, obs, filt):
     return chosen, half
 
 
-def sources(sci, base, err, x0, y0, half, filt, seed):
+def sources(sci, base, err, x0, y0, half, filt, seed, partial=False):
     sl = np.s_[y0 - half : y0 + half, x0 - half : x0 + half]
     raw, m7, sigma = sci[sl], base[sl], err[sl]
     safe = np.where(np.isfinite(raw), raw, -np.inf)
@@ -76,20 +76,31 @@ def sources(sci, base, err, x0, y0, half, filt, seed):
             continue
         counts["candidate"] += 1
         box = np.s_[y - 10 : y + 11, x - 10 : x + 11]
-        if not valid[box].all():
+        observed = valid[box]
+        has_missing_samples = not observed.all()
+        if has_missing_samples != partial:
             counts["invalid"] += 1
             continue
-        sc, r, e = raw[box], m7[box], sigma[box]
+        if (
+            observed[9:12, 9:12].sum() < 5
+            or observed[CORE].sum() < 12
+            or observed[SKY].sum() < 35
+        ):
+            counts["invalid"] += 1
+            continue
+        sc, r, e = (
+            np.where(observed, value[box], np.nan) for value in (raw, m7, sigma)
+        )
         m = sc - r
-        m = m - np.median(m[SKY])
-        amp = m[CORE].sum()
-        peak = sc[10, 10] - np.median(sc[SKY])
+        m = m - np.nanmedian(m[SKY])
+        amp = np.nansum(m[CORE])
+        peak = sc[10, 10] - np.nanmedian(sc[SKY])
         if not lo < peak < hi:
             continue
         if amp <= 0 or m[10, 10] < 0.45 * peak:
             counts["unmodeled"] += 1
             continue
-        g = np.maximum(m, 0) * np.exp(-(RAD**2) / (2 * 1.5**2))
+        g = np.nan_to_num(np.maximum(m, 0)) * np.exp(-(RAD**2) / (2 * 1.5**2))
         cx, cy = 1.45 * np.array([(g * XX).sum(), (g * YY).sum()]) / g.sum()
         if max(abs(cx), abs(cy)) > 0.85:
             counts["shape"] += 1
@@ -116,7 +127,7 @@ def sources(sci, base, err, x0, y0, half, filt, seed):
     return accepted, counts
 
 
-def run(filt, data_dir, positions, out):
+def run(filt, data_dir, positions, out, partial=False):
     ims, lab, _ = extract(filt, [data_dir], positions)
     models = list(ims[:, 1])
     resids = list(ims[:, 2])
@@ -148,6 +159,7 @@ def run(filt, data_dir, positions, out):
                     half,
                     filt,
                     10678 + int(obs) + patch,
+                    partial=partial,
                 )
                 footprints.append(
                     dict(obs=obs, patch=patch, x=x0, y=y0, halfsize=half, **counts)
@@ -166,6 +178,21 @@ def run(filt, data_dir, positions, out):
     resids = np.array(resids)
     labels = np.array(labels)
     labels[:, 7] = models[:, 10, 10]
+    if partial:
+        # Complete the rendered template for interpolation using disjoint calibrated
+        # peers. Missing science and residual samples stay masked in every fit.
+        for i in range(nref, len(labels)):
+            ref = np.flatnonzero(labels[:nref, 0] == labels[i, 0])
+            target = models[i] / labels[i, 7]
+            ref_psfs = models[ref] / labels[ref, 7, None, None]
+            dist = np.nanmean((target[CORE] - ref_psfs[:, CORE]) ** 2, axis=1)
+            dist += 0.015 * np.log(labels[ref, 7] / labels[i, 7]) ** 2
+            nearest = ref_psfs[np.argsort(dist)[:20]]
+            models[i] = np.where(
+                np.isfinite(target),
+                models[i],
+                np.median(nearest, axis=0) * labels[i, 7],
+            )
     features = peer_features(models, labels)
     rows = []
     stamps = []
@@ -178,20 +205,21 @@ def run(filt, data_dir, positions, out):
         )
         design = source_design(filt, ref, resids, models, features, i, labels, err)
         z = r / peak
-        full = r - peak * predict(z, design, np.ones_like(RAD, bool))
-        adaptive_full = r - peak * predict(
-            z, design, np.ones_like(RAD, bool), adaptive=True
-        )
+        valid = np.isfinite(z + err)
+        full = r - peak * predict(z, design, valid)
+        adaptive_full = r - peak * predict(z, design, valid, adaptive=True)
         cv = r.copy()
         adaptive = r.copy()
         for k in range(4):
             test = FOLDS == k
-            cv[test] -= peak * predict(z, design, ~test)[test]
-            adaptive[test] -= peak * predict(z, design, ~test, adaptive=True)[test]
+            cv[test] -= peak * predict(z, design, valid & ~test)[test]
+            adaptive[test] -= (
+                peak * predict(z, design, valid & ~test, adaptive=True)[test]
+            )
         core3 = (abs(XX) <= 1) & (abs(YY) <= 1)
         guard = (abs(XX) <= 2) & (abs(YY) <= 2)
-        guarded = r - peak * predict(z, design, ~guard)
-        ag = r - peak * predict(z, design, ~guard, adaptive=True)
+        guarded = r - peak * predict(z, design, valid & ~guard)
+        ag = r - peak * predict(z, design, valid & ~guard, adaptive=True)
         row = {
             "filt": filt,
             "obs": obs,
@@ -206,7 +234,8 @@ def run(filt, data_dir, positions, out):
             "render_peak": peak,
             "noise": pars[4],
             "nref": len(ref),
-            "formal_core": np.sqrt(np.mean(err[CORE] ** 2)),
+            "measured_core_pixels": int(valid[CORE].sum()),
+            "formal_core": np.sqrt(np.nanmean(err[CORE] ** 2)),
         }
         for name, a in [
             ("m7", r),
@@ -218,7 +247,7 @@ def run(filt, data_dir, positions, out):
             ("adaptive_guard", ag),
         ]:
             for zone, mask in [("core", CORE), ("ring", RING), ("center", core3)]:
-                row[name + "_" + zone] = np.sqrt(np.mean(a[mask] ** 2))
+                row[name + "_" + zone] = np.sqrt(np.nanmean(a[mask] ** 2))
         rows.append(row)
         stamps.append(
             [
@@ -231,7 +260,8 @@ def run(filt, data_dir, positions, out):
                 adaptive + sky,
             ]
         )
-    for name, records in [("blind", rows), ("areas", footprints)]:
+    kind = "partial" if partial else "blind"
+    for name, records in [(kind, rows), ("areas", footprints)]:
         with (out / f"{filt}_{name}.csv").open("w") as f:
             w = csv.DictWriter(f, fieldnames=records[0])
             w.writeheader()
@@ -245,7 +275,7 @@ def run(filt, data_dir, positions, out):
         h.header["BUNIT"] = "MJy/sr"
         hdus.append(h)
     fits.HDUList(hdus).writeto(
-        out / f"{filt}_blind.fits", overwrite=True, checksum=True
+        out / f"{filt}_{kind}.fits", overwrite=True, checksum=True
     )
     print(filt, len(rows), len(footprints), flush=True)
 
@@ -260,6 +290,11 @@ if __name__ == "__main__":
     )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--filter", choices=["F212N", "F480M"], required=True)
+    p.add_argument(
+        "--partial-stamps",
+        action="store_true",
+        help="Evaluate only stamps with missing values and an observable core.",
+    )
     a = p.parse_args()
     a.out.mkdir(exist_ok=True, parents=True)
-    run(a.filter, a.data_dir, a.positions, a.out)
+    run(a.filter, a.data_dir, a.positions, a.out, partial=a.partial_stamps)
