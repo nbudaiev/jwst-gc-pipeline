@@ -4087,7 +4087,8 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
         from jwst_gc_pipeline.photometry import render_predictions as prediction_io
         if prediction_path:
             render_predictions = prediction_io.read_predictions(
-                prediction_path, merged_cat_path, _satrow)
+                prediction_path, merged_cat_path, _satrow,
+                frames={os.path.basename(frame) for frame in overlapping_frames})
     msc = _all_sc[~_satrow]
     mflux = _all_flux[~_satrow]
     sat_sc = _all_sc[_satrow]
@@ -4282,14 +4283,24 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
             kx = np.asarray(xx)[keep]
             ky = np.asarray(yy)[keep]
             kf = np.asarray(mflux)[keep]
+            if len(sat_sc):
+                sxx, syy = ww.world_to_pixel(sat_sc)
+                sxx = np.asarray(sxx, dtype=float)
+                syy = np.asarray(syy, dtype=float)
             if audit_render or prediction_path:
                 ordinary_rows = np.flatnonzero(~_satrow)[keep]
                 core_sat = prediction_io.core_saturated(kx, ky, frame_dq)
                 cat_x, cat_y, cat_flux = kx, ky, kf
-                if prediction_path:
+                prediction_status = np.full(len(kx), 'unlisted', dtype='U20')
+                frame_predictions = render_predictions.get(bn, {})
+                if frame_predictions:
+                    sat_xy = np.column_stack((sxx, syy)) if len(sat_sc) else ()
+                    reasons = prediction_io.prediction_blocks(kx, ky, frame_dq, core_sat, sat_xy)
+                    selected = np.isin(ordinary_rows, list(frame_predictions))
+                    prediction_status[selected] = np.where(reasons[selected] == '', 'applied',
+                                                            reasons[selected])
                     kx, ky, kf = prediction_io.apply_predictions(
-                        render_predictions.get(bn, {}), ordinary_rows,
-                        kx, ky, kf, core_sat)
+                        frame_predictions, ordinary_rows, kx, ky, kf, reasons != '')
             # BRIGHT / faint split (MIRI, gated by MERGE_SATSTAR_RENDER_CAP).  A very
             # bright star's broad near-saturation core is mis-fit by the peaked
             # STPSF -- over-predicted (a pedestal-gouging hole) or under-predicted
@@ -4322,9 +4333,6 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
             # frames where it was not saturated, gouging a hole in the background.
             srx, sry, srf = [], [], []
             if len(sat_sc):
-                sxx, syy = ww.world_to_pixel(sat_sc)
-                sxx = np.asarray(sxx, dtype=float)
-                syy = np.asarray(syy, dtype=float)
                 _ri, n_wing = _uncovered_satstar_rows(
                     sxx, syy, sat_flux, satstar_sm, satstar_cover_thresh,
                     (ny, nx), half_w, half_h, acc_xy=acc_xy,
@@ -4443,6 +4451,7 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                     ii = np.flatnonzero(inside)
                     rerender = np.isin(ii, _ri)
                     rows = np.r_[rows, np.flatnonzero(_satrow)[ii]]
+                    prediction_status = np.r_[prediction_status, np.full(len(ii), 'satstar_row')]
                     px, py = np.r_[px, sxx[ii]], np.r_[py, syy[ii]]
                     pf = np.r_[pf, sat_flux[ii]]
                     # The satstar model was removed before this renderer. Its
@@ -4457,7 +4466,7 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                     f'{stem}_render_audit.fits', bn, merged_cat_path, origin, rows,
                     px, py, pf, rx_a, ry_a, rf_a, route, core_sat, prediction_path,
                     cover_mode=('accepted' if acc_xy is not None else 'model'),
-                    sat_model=sat_model_path)
+                    sat_model=sat_model_path, prediction_status=prediction_status)
             _result[kind] = (out_resid, out_model, raw_resid, raw_model)
         return _result
 

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 from astropy.table import Table
+from scipy.spatial import cKDTree
 
 from jwst_gc_pipeline.atomic_io import atomic_write
 
@@ -16,7 +17,7 @@ def catalog_digest(path):
     return digest.hexdigest()
 
 
-def read_predictions(path, catalog, satrow):
+def read_predictions(path, catalog, satrow, *, frames=None):
     """Read independent, bounded offsets keyed to a frame and original catalog row.
 
     An ECSV contains frame (original filename with extension), row (zero-based),
@@ -34,6 +35,8 @@ def read_predictions(path, catalog, satrow):
         raise ValueError('render prediction table contains missing values')
     if table['row'].dtype.kind not in 'iu':
         raise ValueError('render prediction row must be an integer')
+    if any(table[name].ndim != 1 for name in needed):
+        raise ValueError('render predictions need one scalar per column and row')
     rows = np.asarray(table['row'])
     if np.any((rows < 0) | (rows >= len(satrow))):
         raise ValueError('render prediction row outside merged catalog')
@@ -48,6 +51,8 @@ def read_predictions(path, catalog, satrow):
     result = {}
     for frame, row, delta in zip(table['frame'], rows, offsets):
         frame = str(frame)
+        if frames is not None and frame not in frames:
+            raise ValueError(f'render prediction frame is outside this run: {frame}')
         if not frame or Path(frame).name != frame:
             raise ValueError('render prediction frame must be a basename')
         by_row = result.setdefault(frame, {})
@@ -57,8 +62,8 @@ def read_predictions(path, catalog, satrow):
     return result
 
 
-def core_saturated(x, y, dq):
-    """Any SATURATED flag within 2 pixels of the projected catalog position."""
+def core_flagged(x, y, dq, bits):
+    """Any selected DQ bit within 2 pixels of the projected catalog position."""
     hit = np.zeros(len(x), dtype=bool)
     ix, iy = np.rint(x).astype(int), np.rint(y).astype(int)
     for dy in range(-2, 3):
@@ -67,8 +72,33 @@ def core_saturated(x, y, dq):
             inside = ((cx >= 0) & (cy >= 0) & (cx < dq.shape[1]) & (cy < dq.shape[0])
                       & ((cx-x)**2 + (cy-y)**2 <= 4))
             idx = np.flatnonzero(inside)
-            hit[idx] |= (dq[cy[idx], cx[idx]] & 2) != 0
+            hit[idx] |= (dq[cy[idx], cx[idx]] & bits) != 0
     return hit
+
+
+def core_saturated(x, y, dq):
+    return core_flagged(x, y, dq, 2)
+
+
+def prediction_blocks(x, y, dq, saturated, sat_xy):
+    """The calibration used isolated stars with complete, well-measured cores."""
+    reason = np.full(len(x), '', dtype='U20')
+    if not len(x):
+        return reason
+    xy = np.column_stack((x, y))
+    # Query the second catalog row, counting a coincident duplicate as a blend.
+    if len(xy) > 1:
+        distances, _ = cKDTree(xy).query(xy, k=2)
+        reason[distances[:, 1] <= 4.] = 'close_catalog_row'
+    sat_xy = np.asarray(sat_xy, dtype=float).reshape(-1, 2)
+    sat_xy = sat_xy[np.isfinite(sat_xy).all(axis=1)]
+    if len(sat_xy):
+        reason[cKDTree(sat_xy).query(xy)[0] <= 4.] = 'close_satstar'
+    edge = (x < 2) | (y < 2) | (x > dq.shape[1]-3) | (y > dq.shape[0]-3)
+    reason[edge] = 'edge'
+    reason[core_flagged(x, y, dq, 1)] = 'do_not_use'
+    reason[saturated] = 'saturated'
+    return reason
 
 
 def apply_predictions(predict, rows, x, y, flux, sat):
@@ -81,12 +111,15 @@ def apply_predictions(predict, rows, x, y, flux, sat):
 
 
 def write_audit(path, frame, catalog, origin, rows, x, y, merged_flux, rx, ry,
-                render_flux, route, sat, predictions, cover_mode='', sat_model=''):
+                render_flux, route, sat, predictions, cover_mode='', sat_model='',
+                prediction_status=None):
     """Positions are zero-based parent detector pixels; satstar light is upstream."""
     table = Table(dict(row=rows, x_catalog=x+origin[0], y_catalog=y+origin[1],
                        flux_catalog=merged_flux, x_render=rx+origin[0],
                        y_render=ry+origin[1], flux_merged_render=render_flux,
                        route=route, core_saturated=sat))
+    if prediction_status is not None:
+        table['prediction'] = prediction_status
     table.meta.update(FRAME=frame, CATALOG=Path(catalog).name,
                       PREDICT=Path(predictions).name if predictions else 'NONE',
                       XFRAME='DETECTOR_ZERO_BASED', COVER=cover_mode,

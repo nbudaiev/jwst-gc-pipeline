@@ -87,3 +87,27 @@ def test_m7_builder_writes_routing_and_honors_only_ordinary_prediction(tmp_path,
                                [0., cover.E2E_FLUX['B'], 1.02 * cover.E2E_FLUX['C']])
     assert np.isnan(audit['x_render'].filled(np.nan)[0])
     assert audit['x_render'][2]-audit['x_catalog'][2] == pytest.approx(.04)
+
+
+def test_prediction_blocks_edges_bad_pixels_and_known_blends():
+    from jwst_gc_pipeline.photometry.render_predictions import prediction_blocks
+    x = np.array([10., 12., 25., 26., 40., 1., 60.])
+    y = np.array([10., 10., 15., 30., 30., 20., 30.])
+    dq = np.zeros((70, 70), dtype='uint32')
+    dq[14, 25] = 1
+    dq[29, 26] = 2
+    flag = core_saturated(x, y, dq)
+    reason = prediction_blocks(x, y, dq, flag, [(42.9, 30.), (np.nan, 20.)])
+    assert reason.tolist() == ['close_catalog_row', 'close_catalog_row', 'do_not_use',
+                               'saturated', 'close_satstar', 'edge', '']
+
+
+def test_prediction_frame_must_match_a_rendered_frame(tmp_path):
+    cat = tmp_path/'cat.fits'
+    Table({'flux': [1.]}).write(cat)
+    t = Table({'frame': ['other.fits'], 'row': [0], 'dx': [.02], 'dy': [0.], 'dlogflux': [0.]})
+    t.meta['catalog_sha256'] = catalog_digest(cat)
+    path = tmp_path/'predictions.ecsv'
+    t.write(path)
+    with pytest.raises(ValueError, match='outside this run'):
+        read_predictions(path, cat, np.zeros(1, dtype=bool), frames={'science.fits'})
