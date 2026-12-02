@@ -682,7 +682,7 @@ def combine_singleframe(tbls, max_offset=0.10 * u.arcsec, realign=False, nanaver
                         min_offset=0.10*u.arcsec,
                         offsets_table=None,
                         verbose=True,
-                        filtername=None
+                        filtername=None, recover_repeated_companions=False
                         ):
     """
 
@@ -781,6 +781,19 @@ def combine_singleframe(tbls, max_offset=0.10 * u.arcsec, realign=False, nanaver
               f"returning a zero-row table", flush=True)
         return _empty_combine_output(tbls, column_names, flux_colname,
                                      flux_error_colname, skycoord_colname)
+
+    # A later exposure can jointly resolve a pair that the first exposure
+    # blended.  Both rows then fall inside the first seed's exclusion radius.
+    if recover_repeated_companions and dao and not realign and _filt.upper() == 'F212N':
+        from .repeated_companions import repeated_companion_seeds
+
+        fwhm = _band_fwhm_arcsec(_filt) * u.arcsec
+        secondary = repeated_companion_seeds(basecrds, tbls, fwhm, min_offset)
+        if len(secondary):
+            basecrds = SkyCoord([basecrds, secondary])
+        if verbose:
+            print(f"combine_singleframe: {len(secondary)} independently "
+                  "resolved companion seeds added", flush=True)
 
     # do one loop of re-matching
     # We use only mutual best-matches for the realignment measurement to avoid spurious matches, e.g., if there are three stars in a line, we only want to match two if they are each other's best match
@@ -2432,15 +2445,18 @@ def merge_individual_frames(module='merged', suffix="", desat=False, filtername=
             # ~one tile per 250k detections, capped at the worker count
             _nchunks = min(int(merge_workers),
                            max(2, int(np.ceil(_total_det / 250_000))))
+    _recover_pairs = (iteration_label == 'm2' and str(filtername).upper() == 'F212N'
+                      and os.environ.get('F212N_RECOVER_REPEATED_COMPANIONS') == '1')
+    _pair_kw = {'recover_repeated_companions': True} if _recover_pairs else {}
     if _nchunks > 1:
         print(f"merge_individual_frames: spatial-chunked combine "
               f"({_nchunks} tiles, {merge_workers} workers)", flush=True)
         merged_exposure_table = combine_singleframe_chunked(
             tables, n_chunks=_nchunks, workers=int(merge_workers),
-            offsets_table=offsets_table, filtername=filtername)
+            offsets_table=offsets_table, filtername=filtername, **_pair_kw)
     else:
         merged_exposure_table = combine_singleframe(
-            tables, offsets_table=offsets_table, filtername=filtername)
+            tables, offsets_table=offsets_table, filtername=filtername, **_pair_kw)
 
     # The _allcols superset is a debugging artifact, not a product: the minimal
     # table below is derived from THIS in-memory table by column selection, so

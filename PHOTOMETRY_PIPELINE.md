@@ -289,6 +289,14 @@ rejection**.
 
 ### Merge + vet (per-phase barrier)
 
+Set `F212N_RECOVER_REPEATED_COMPANIONS=1` to let the F212N m2 DAO merge
+recover a pair that the first covering exposure blended. At least three
+distinct exposures must jointly fit both sources with clean flags,
+S/N above 10, consistent positions and separation vectors (0.15 PSF FWHM),
+and flux ratios that agree within a factor of 1.35. The ordinary per-frame
+measurements, catalog averaging and vetting are used for each recovered row.
+This option applies when finalizing existing m2 per-frame catalogs.
+
 After each phase the per-frame catalogs are merged, `iter_found` is tagged, and
 the merged catalog is vetted by `_filter_extended_emission`. NIRCam keeps a
 source if it is **star-like**
