@@ -6,21 +6,9 @@ from pathlib import Path
 import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
-from scene_model import CORE, RAD, SKY, XX, YY
+from scene_model import CORE, RAD, SKY, XX, YY, sky_plane
 
 PATCHES = ("stage14", "stage15", "moduleB")
-
-
-def sky_plane(stamp):
-    a = np.stack((np.ones_like(XX), XX / 10, YY / 10), -1)
-    good = SKY & np.isfinite(stamp)
-    for _ in range(3):
-        b = np.linalg.lstsq(a[good], stamp[good], rcond=None)[0]
-        residual = stamp - a @ b
-        med = np.median(residual[good])
-        noise = max(1e-6, 1.4826 * np.median(abs(residual[good] - med)))
-        good = SKY & (abs(residual - med) < 3.5 * noise)
-    return a @ b, noise
 
 
 def extract(filt, directory, positions):

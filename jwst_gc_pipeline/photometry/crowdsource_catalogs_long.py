@@ -3297,6 +3297,10 @@ def save_residual_datamodel(input_filename, output_filename, data, clear_dq=Fals
                             break
                     hdul.flush()
 
+            if os.environ.get('GC_SHARE_CAL_BLOCKS') == '1':
+                from .scratch_fits import share_cal_blocks
+                share_cal_blocks(staged, input_filename)
+
 
 def _cutout_smooth_residual_bg(residual_i2d_path, median_size=3, overwrite=False):
     """Median-smooth a cutout residual mosaic into its ``_smoothed_bg`` sibling.
@@ -4271,8 +4275,12 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
             with fits.open(raw_resid) as h:
                 ww = frame_wcs(h)
                 base = h['SCI'].data.astype(float)
-                if audit_render or prediction_path:
+                protected_grid = (getattr(options, 'protected_f212n_grid_dir', None)
+                                  if filtername.upper() == 'F212N' else None)
+                if audit_render or prediction_path or protected_grid:
                     frame_dq = np.array(h['DQ'].data)
+                if protected_grid:
+                    frame_err = np.array(h['ERR'].data, dtype=float)
             with fits.open(raw_model) as h:
                 base = base + h['SCI'].data.astype(float)  # = data_for_residual
             xx, yy = ww.world_to_pixel(msc)
@@ -4353,6 +4361,14 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                          'y_fit': np.asarray(ry, dtype=float),
                          'flux_fit': np.asarray(rf, dtype=float)})
             mc_model = _render_model_from_table(tbl, rg, base.shape, psf_shape)
+            if protected_grid and len(tbl):
+                from .protected_f212n import refine
+                nprotected = refine(
+                    tbl, mc_model, base, frame_err, (frame_dq & 3) != 0,
+                    rg, protected_grid, frame_detector, origin=(x0, y0),
+                    psf_shape=psf_shape, update_catalog=False)
+                print(f"mergedcat {kind} {bn}: protected F212N fit for "
+                      f"{nprotected} bright primaries", flush=True)
             # BRIGHT group = bright non-saturated rows + uncovered saturated stars.
             # Render them and FLAT-TOP against the above-pedestal data over a
             # core+shoulder mask (radius k*FWHM): the cap stops a peaked/over-flux
@@ -4600,6 +4616,7 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
         # the release stages only the merged module's highest iteration), so
         # intermediate phases and the final phase's nrca/nrcb blocks skip it
         # (write_model_i2d=False) -- see run_manual_pipeline.
+        mpath = None
         if not write_model_i2d:
             print(f"mergedcat: skipped {kind} model i2d (an intermediate phase, "
                   f"or a module the release does not stage; "
@@ -4616,6 +4633,11 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                 written_model[kind], pipeline_dir, model_product,
                 crop_to_data=(_shared_wcs is None), output_wcs=_shared_wcs)
             print(f"mergedcat: wrote {kind} model i2d {mpath}", flush=True)
+        if (getattr(options, 'adaptive_f480m_residuals', False)
+                and filtername.upper() == 'F480M' and kind == 'basic'
+                and iteration_label in ('m3', 'm4', 'm5', 'm6', 'm7')):
+            from .adaptive_f480m import correct_mosaic
+            correct_mosaic(_data_i2d, outpaths[kind], model_path=mpath)
     return outpaths
 
 
@@ -5994,10 +6016,16 @@ def main(smoothing_scales={'f182m': 0.25, 'f187n':0.25, 'f212n':0.55,
                             '> 1.  Larger = fewer fork events but coarser '
                             'load-balance; ~100 is reasonable for nrca1-class '
                             'frames.'))
+    parser.add_option('--protected-f212n-grid-dir', default=None,
+                      help='Apply native-frame, companion-protected bright F212N fits using '
+                           'the empirical core FITS grids in this directory.')
     parser.add_option('--mergedcat-render-predictions', default=None,
                       help='For the merged m7 render: ECSV of independent NIRCam per-frame, per-row dx/dy/dlogflux '
                            'predictions, keyed to the SHA256 of the merged catalog. '
                            'Applies to ordinary unsaturated rows only. Default off.')
+    parser.add_option('--adaptive-f480m-residuals', default=False, action='store_true',
+                      help='Apply the F480M adaptive bright-star core model to the m3-m7 '
+                           'merged-catalog residual mosaics used for subsequent detections.')
     parser.add_option('--mergedcat-render-audit', default=False, action='store_true',
                       help='For the merged m7 render: write a per-frame FITS table of NIRCam catalog and rendered '
                            'detector positions, fluxes, saturation and routing.')

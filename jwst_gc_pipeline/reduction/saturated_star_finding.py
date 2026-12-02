@@ -205,9 +205,6 @@ def get_psf(header, path_prefix='.', use_merged_psf_for_merged=False, fov_pixels
     psfgen.filter = filtername
     obsdate = header['DATE-OBS']
 
-    with open(os.path.expanduser('~/.mast_api_token'), 'r') as fh:
-        api_token = fh.read().strip()
-
     npsf = 16
     oversample = 2
     # Default fov_pixels: 512 if not overridden by caller.  In-FOV satstar
@@ -257,8 +254,16 @@ def get_psf(header, path_prefix='.', use_merged_psf_for_merged=False, fov_pixels
 
         print(f"Attempting to load PSF for {obsdate}")
         try:
-            Mast.login(api_token.strip())
-            os.environ['MAST_API_TOKEN'] = api_token.strip()
+            # Cached grids and public WSS observations can be used anonymously.
+            # Only authenticate when the operator has supplied a credential.
+            token_file = os.path.expanduser('~/.mast_api_token')
+            api_token = os.environ.get('MAST_API_TOKEN')
+            if not api_token and os.path.isfile(token_file):
+                with open(token_file) as fh:
+                    api_token = fh.read().strip()
+            if api_token:
+                Mast.login(api_token)
+                os.environ['MAST_API_TOKEN'] = api_token
 
             psfgen.load_wss_opd_by_date(f'{obsdate}T00:00:00')
         except (urllib3.exceptions.ReadTimeoutError,

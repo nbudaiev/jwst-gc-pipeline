@@ -43,7 +43,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(ssf, 'get_fwhm', lambda header, instrument_replacement=None: (0.1, 2.0))
     monkeypatch.setattr(ssf, 'load_stpsf_grid', lambda fn: st)
     monkeypatch.setenv('HOME', str(tmp_path))
-    (tmp_path / '.mast_api_token').write_text('token')
     psfs = tmp_path / 'psfs'
     psfs.mkdir()
     for name in ('nircam_nrcb5_f480m', 'nircam_nrcb5_f212n', 'nircam_nrcb1_f480m',

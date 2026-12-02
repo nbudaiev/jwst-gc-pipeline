@@ -1611,7 +1611,8 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
                       frame_ww=None, protect_xy=None, protect_radius_pix=0.0,
                       handoff_xy=None, handoff_radius_pix=0.0,
                       companion_seed_xy=None, companion_seed_radius_pix=0.0,
-                      companion_restored_mask=None):
+                      companion_restored_mask=None, protected_detector=None,
+                      protected_origin=(0, 0)):
     """One single-pass ``PSFPhotometry`` fit seeded by ``init_params``, followed
     by the standard post-fit cleanup chain (mirrors the legacy BASIC block):
 
@@ -2113,6 +2114,18 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
 
     if kif:
         modsky = _list_keep_in_fit(phot, modsky, data.shape, label)
+
+    if protected_detector is not None and len(phot.results):
+        from .protected_f212n import refine
+        invalid = np.asarray(mask, bool) | np.asarray(bad, bool)
+        if dq is not None:
+            invalid |= (np.asarray(dq, dtype=np.uint32) & 3) != 0
+        nprotected = refine(
+            phot.results, modsky, data, err, invalid, dao_psf_model,
+            options.protected_f212n_grid_dir, protected_detector,
+            origin=protected_origin)
+        print(f"[{label}] protected F212N fit for {nprotected} bright primaries",
+              flush=True)
 
     return phot.results, modsky, phot
 
@@ -4981,7 +4994,7 @@ def _prepare_frame_for_photometry(options, filtername, module, field, basepath,
         handoff_unaccepted_sat=handoff_unaccepted_sat,
         original_data=original_data, background_map=background_map,
         bkg_basis=bkg_basis,
-        out_basepath=out_basepath, filename=filename,
+        out_basepath=out_basepath, filename=filename, parent_origin=(cx0, cy0),
         proposal_id=proposal_id, field=field, filtername=filtername,
         module=module, pupil=pupil)
 
@@ -5493,6 +5506,11 @@ def do_photometry_step_manual(options, filtername, module, detector, field, base
             frame_ww=ctx.ww, protect_xy=_protect_xy,
             protect_radius_pix=_protect_radius,
             handoff_xy=_handoff_xy, handoff_radius_pix=_handoff_radius,
+            protected_detector=(perframe_detector_token(filename)
+                                if filtername.upper() == 'F212N' and
+                                getattr(options, 'protected_f212n_grid_dir', None)
+                                else None),
+            protected_origin=getattr(ctx, 'parent_origin', (0, 0)),
             **_companion_kw)
 
     if manual_phase == 'm12':
@@ -7068,7 +7086,29 @@ def _annulus_prominence(image, x, y, *, half=10, core_r=1.5, ann_in=4):
     return out
 
 
-def _build_i2d_augmented_seed(detection_i2d_path, prev_vetted_path, filtername, *,
+def _build_i2d_augmented_seed(detection_i2d_path, prev_vetted_path, filtername,
+                              *, protect_adaptive=True, **kwargs):
+    """Publish the previous vetted stars and newly detected coadd seeds."""
+    outpath = vetted_to_i2dseed(prev_vetted_path)
+    if outpath == prev_vetted_path:
+        raise ValueError(f"i2d-augmented seed: {os.path.basename(prev_vetted_path)} "
+                         "has no '_vetted.fits' suffix, so the output would overwrite it")
+    fixed = _i2d_seed_table(detection_i2d_path, prev_vetted_path, filtername, **kwargs)
+    if protect_adaptive and filtername.upper() == 'F480M':
+        hdr = fits.getheader(detection_i2d_path, 0)
+        if hdr.get('ADAPTF48') and hdr.get('NADAPF48', 0):
+            from jwst_gc_pipeline.photometry.adaptive_f480m import (
+                read_correction, preserve_offaxis_seeds)
+            rows, patches = read_correction(detection_i2d_path)
+            control = _i2d_seed_table(detection_i2d_path, prev_vetted_path, filtername,
+                                      restore=(rows, patches), **kwargs)
+            ww = wcs.WCS(fits.getheader(detection_i2d_path, 'SCI')).celestial
+            fixed = preserve_offaxis_seeds(fixed, control, rows, ww)
+    write_table_atomic(fixed, outpath)
+    return outpath
+
+
+def _i2d_seed_table(detection_i2d_path, prev_vetted_path, filtername, *, restore=None,
                               local_snr_min=5.0, roundlo=-0.5, roundhi=0.5,
                               sharplo=0.4, sharphi=1.2, bg_subtract_path=None,
                               struct_x=0.0, struct_y=0.0, struct_robust=False,
@@ -7116,17 +7156,11 @@ def _build_i2d_augmented_seed(detection_i2d_path, prev_vetted_path, filtername, 
     ``prev_vetted_path`` are False.
 
     The i2d cutouts are drizzled at the native detector scale (0.063"/px), so the
-    per-frame pixel FWHM applies unchanged.  Returns the seed-catalog path.
+    per-frame pixel FWHM applies unchanged. Returns the augmented seed table.
     """
     from astropy.coordinates import SkyCoord
 
     outpath = vetted_to_i2dseed(prev_vetted_path)
-    if outpath == prev_vetted_path:
-        # writing the augmented seed over its own input (a shared seed such as
-        # the m7 cross-band seed) corrupts every other shard that reads it
-        raise ValueError(f"[{label}] i2d-augmented seed: {os.path.basename(prev_vetted_path)} "
-                         f"has no '_vetted.fits' suffix, so the output would overwrite it")
-
     ftab = Table.read(_L.fwhm_table_path())
     fwhm_pix = float(ftab[ftab['Filter'] == filtername]['PSF FWHM (pixel)'][0])
 
@@ -7134,6 +7168,11 @@ def _build_i2d_augmented_seed(detection_i2d_path, prev_vetted_path, filtername, 
         names = [h.name for h in dh]
         sci = dh['SCI'] if 'SCI' in names else dh[0]
         data = np.asarray(sci.data, dtype=float)
+        if restore is not None:
+            from jwst_gc_pipeline.photometry.adaptive_f480m import add_to_render
+            if np.shares_memory(data, sci.data):
+                data = data.copy()
+            add_to_render(data, *restore, sign=1)
         ww_i2d = wcs.WCS(sci.header)
         wht = (np.asarray(dh['WHT'].data, dtype=float) if 'WHT' in names else None)
         err = (np.asarray(dh['ERR'].data, dtype=float) if 'ERR' in names else None)
@@ -7311,11 +7350,9 @@ def _build_i2d_augmented_seed(detection_i2d_path, prev_vetted_path, filtername, 
     # every 'i2d' row is at least this far from every prev seed
     # (annotate_independent_detection matches them back at this radius)
     out.meta['DEDUPMAS'] = float(match_as * 1e3)
-    # keyed by (filter, module), not by shard -- see write_table_atomic
-    write_table_atomic(out, outpath)
     print(f"[{label}] i2d-augmented seed: {len(prev_sky)} prev + {n_new} new i2d "
           f"-> {len(out)} ({os.path.basename(outpath)})", flush=True)
-    return outpath
+    return out
 
 
 # ---------------------------------------------------------------------------
