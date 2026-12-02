@@ -4076,6 +4076,18 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
         _satrow = np.asarray(merged['replaced_saturated'], dtype=bool)
     else:
         _satrow = np.zeros(len(merged), dtype=bool)
+    final_merged = str(iteration_label).lower().strip('_') == 'm7' and module == 'merged'
+    audit_render = final_merged and getattr(options, 'mergedcat_render_audit', False)
+    prediction_path = (getattr(options, 'mergedcat_render_predictions', None)
+                       if final_merged else None)
+    render_predictions = {}
+    if audit_render or prediction_path:
+        if _instrument_from_filter(filtername) != 'NIRCam':
+            raise ValueError('render predictions and routing audits currently support NIRCam')
+        from jwst_gc_pipeline.photometry import render_predictions as prediction_io
+        if prediction_path:
+            render_predictions = prediction_io.read_predictions(
+                prediction_path, merged_cat_path, _satrow)
     msc = _all_sc[~_satrow]
     mflux = _all_flux[~_satrow]
     sat_sc = _all_sc[_satrow]
@@ -4171,6 +4183,7 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
         # crop for cutout runs, the original frame full-frame), same pixel grid
         # as the per-frame residual/model
         satstar_sm = None
+        sat_model_path = None
         acc_xy = None
         if sat_suffix is not None:
             if getattr(options, 'cutout_region', ''):
@@ -4184,6 +4197,11 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
             # own satstar pass fitted it (_satstar_render_covered)
             satstar_sm, acc_xy = _load_frame_satstar_cover(
                 _fitter_in, sat_suffix, _cover_mode)
+            if audit_render and satstar_sm is not None:
+                sat_stem = os.path.splitext(str(_fitter_in))[0] + sat_suffix
+                extended = sat_stem + '_extended_satstar_model.fits'
+                sat_model_path = (extended if os.path.isfile(extended)
+                                  else sat_stem + '_satstar_model.fits')
             if _cover_mode == 'accepted' and satstar_sm is not None:
                 # no usable satstar catalog: this frame keeps the
                 # model-threshold test (counted in the summary line below)
@@ -4252,6 +4270,8 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
             with fits.open(raw_resid) as h:
                 ww = frame_wcs(h)
                 base = h['SCI'].data.astype(float)
+                if audit_render or prediction_path:
+                    frame_dq = np.array(h['DQ'].data)
             with fits.open(raw_model) as h:
                 base = base + h['SCI'].data.astype(float)  # = data_for_residual
             xx, yy = ww.world_to_pixel(msc)
@@ -4262,6 +4282,14 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
             kx = np.asarray(xx)[keep]
             ky = np.asarray(yy)[keep]
             kf = np.asarray(mflux)[keep]
+            if audit_render or prediction_path:
+                ordinary_rows = np.flatnonzero(~_satrow)[keep]
+                core_sat = prediction_io.core_saturated(kx, ky, frame_dq)
+                cat_x, cat_y, cat_flux = kx, ky, kf
+                if prediction_path:
+                    kx, ky, kf = prediction_io.apply_predictions(
+                        render_predictions.get(bn, {}), ordinary_rows,
+                        kx, ky, kf, core_sat)
             # BRIGHT / faint split (MIRI, gated by MERGE_SATSTAR_RENDER_CAP).  A very
             # bright star's broad near-saturation core is mis-fit by the peaked
             # STPSF -- over-predicted (a pedestal-gouging hole) or under-predicted
@@ -4403,6 +4431,33 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                 save_residual_datamodel(raw_resid, out_resid, mc_resid)
                 save_residual_datamodel(raw_model, out_model, mc_model_display,
                                         clear_dq=True)
+            if audit_render:
+                rows = ordinary_rows
+                px, py, pf = cat_x, cat_y, cat_flux
+                rx_a, ry_a, rf_a = kx, ky, kf
+                route = np.full(len(rows), 'ordinary', dtype='U20')
+                if len(sat_sc):
+                    inside = (np.isfinite(sxx) & np.isfinite(syy) & np.isfinite(sat_flux)
+                              & (sxx > -half_w) & (sxx < nx+half_w)
+                              & (syy > -half_h) & (syy < ny+half_h))
+                    ii = np.flatnonzero(inside)
+                    rerender = np.isin(ii, _ri)
+                    rows = np.r_[rows, np.flatnonzero(_satrow)[ii]]
+                    px, py = np.r_[px, sxx[ii]], np.r_[py, syy[ii]]
+                    pf = np.r_[pf, sat_flux[ii]]
+                    # The satstar model was removed before this renderer. Its
+                    # flux is not recoverable from this row's merged flux.
+                    rx_a = np.r_[rx_a, np.where(rerender, sxx[ii], np.nan)]
+                    ry_a = np.r_[ry_a, np.where(rerender, syy[ii], np.nan)]
+                    rf_a = np.r_[rf_a, np.where(rerender, sat_flux[ii], 0.)]
+                    route = np.r_[route, np.where(rerender, 'sat_uncovered', 'satstar_model')]
+                    core_sat = np.r_[core_sat,
+                                     prediction_io.core_saturated(sxx[ii], syy[ii], frame_dq)]
+                prediction_io.write_audit(
+                    f'{stem}_render_audit.fits', bn, merged_cat_path, origin, rows,
+                    px, py, pf, rx_a, ry_a, rf_a, route, core_sat, prediction_path,
+                    cover_mode=('accepted' if acc_xy is not None else 'model'),
+                    sat_model=sat_model_path)
             _result[kind] = (out_resid, out_model, raw_resid, raw_model)
         return _result
 
@@ -5930,6 +5985,13 @@ def main(smoothing_scales={'f182m': 0.25, 'f187n':0.25, 'f212n':0.55,
                             '> 1.  Larger = fewer fork events but coarser '
                             'load-balance; ~100 is reasonable for nrca1-class '
                             'frames.'))
+    parser.add_option('--mergedcat-render-predictions', default=None,
+                      help='For the merged m7 render: ECSV of independent NIRCam per-frame, per-row dx/dy/dlogflux '
+                           'predictions, keyed to the SHA256 of the merged catalog. '
+                           'Applies to ordinary unsaturated rows only. Default off.')
+    parser.add_option('--mergedcat-render-audit', default=False, action='store_true',
+                      help='For the merged m7 render: write a per-frame FITS table of NIRCam catalog and rendered '
+                           'detector positions, fluxes, saturation and routing.')
     parser.add_option('--mergedcat-render-threads', dest='mergedcat_render_threads',
                       default=1, type='int',
                       help=('EXPERIMENTAL: render the per-frame merged-catalog '
