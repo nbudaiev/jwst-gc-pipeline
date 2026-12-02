@@ -59,3 +59,30 @@ def test_protected_fit_retains_a_known_neighbor_and_honors_core_dq(tmp_path):
     assert refine(solo, model, science, np.full(xs.shape, 5.), mask, psf,
                   tmp_path, 'nrcb2') == 0
     assert np.array_equal(unchanged, model)
+
+
+def test_annulus_weight_uses_no_core_pixels():
+    from jwst_gc_pipeline.photometry.protected_f212n import annulus_transfer_weight, NATIVE_R
+    delta = np.exp(-NATIVE_R**2/18) * 200.
+    sigma = np.ones_like(delta)
+    valid = np.zeros(delta.shape, dtype=bool)
+    baseline = .25*delta+9
+    w = annulus_transfer_weight(baseline, delta, sigma, valid)
+    assert .25 < w < .26
+    baseline[NATIVE_R <= 3] = 1e7
+    assert annulus_transfer_weight(baseline, delta, sigma, valid) == w
+
+
+def test_bright_primary_recruits_overlapping_seed_stamps_up_to_group_cap():
+    from jwst_gc_pipeline.photometry.crowdsource_catalogs_long import CappedSourceGrouper
+    from jwst_gc_pipeline.photometry.protected_f212n import BrightWingGrouper
+    data = np.zeros((90, 90))
+    data[20, 20] = 25000
+    xy = np.array([(20,20), (25.4,20), (17,25.6), (60,60), (65.4,60)])
+    base = CappedSourceGrouper(4.6, 2)
+    before = base(*xy.T)
+    grouped = BrightWingGrouper(base, data, np.zeros_like(data,bool))(*xy.T)
+    assert before[0] != before[1]
+    assert grouped[0] == grouped[1]
+    assert grouped[0] != grouped[2]  # cap prevents a third group member
+    assert grouped[3] != grouped[4]  # no bright primary here

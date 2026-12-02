@@ -6,6 +6,7 @@ import shutil
 from uuid import uuid4
 
 import numpy as np
+from astropy import units as u
 from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
@@ -134,8 +135,10 @@ def _scene_inputs(science, residual, error):
     )
 
 
-def measure_corrections(science, residual, error, *, validate=False):
+def measure_corrections(science, residual, error, *, validate=False, terminal=False):
     """Return rows and additive 9×9 model corrections in MJy/sr, on the original grid."""
+    taper = np.clip(3 - RAD, 0, 1)
+    taper = taper**2 * (3 - 2 * taper)
     scenes = _scene_inputs(science, residual, error)
     rows, patches = [], []
     if scenes is not None:
@@ -168,6 +171,8 @@ def measure_corrections(science, residual, error, *, validate=False):
                 z = r / peak
                 valid = np.ones(r.shape, dtype=bool)
                 model_add = peak * predict(z, design, valid, adaptive=True)
+                if terminal:
+                    model_add = model_add * taper
                 after = r - model_add
                 heldout = np.nan
                 if validate:
@@ -175,6 +180,8 @@ def measure_corrections(science, residual, error, *, validate=False):
                     for fold in range(4):
                         test = FOLDS == fold
                         pred = peak * predict(z, design, ~test, adaptive=True)
+                        if terminal:
+                            pred = pred * taper
                         cv[test] -= pred[test]
                     heldout = np.sqrt(np.mean(cv[CORE] ** 2))
                 rows.append(
@@ -210,23 +217,27 @@ def _check_grid(first, second):
         raise ValueError("F480M data and render WCS differ by more than 0.01 pixel")
 
 
-def _publish(source, output, rows, patches, sign, audit_id):
+def _publish(source, output, rows, patches, sign, audit_id, terminal):
     with atomic_write(str(output)) as tmp:
         shutil.copyfile(source, tmp)
         with fits.open(tmp, mode="update", memmap=True) as hd:
             data = hd["SCI"].data
             add_to_render(data, rows, patches, sign=sign)
+            hd[0].header["ADAPTERM"] = (terminal, "Terminal compact F480M rendering")
             hd[0].header["ADAPTF48"] = (True, "Adaptive F480M mosaic core correction")
-            hd[0].header["ADAPID"] = (
-                audit_id,
-                "Matching F480M sparse correction audit",
-            )
+            hd[0].header["ADAPID"] = (audit_id, "Sparse correction ID")
             hd[0].header["NADAPF48"] = (len(rows), "Number of modeled bright stars")
             hd.flush()
 
 
 def correct_mosaic(
-    science_path, residual_path, *, output_path=None, model_path=None, validate=False
+    science_path,
+    residual_path,
+    *,
+    output_path=None,
+    model_path=None,
+    validate=False,
+    terminal=False,
 ):
     """Publish the corrected residual plus model if requested; save the applied patches.
 
@@ -241,10 +252,12 @@ def correct_mosaic(
         s, r = sh["SCI"], rh["SCI"]
         _check_grid(s, r)
         for hdu in (s, r):
-            if str(hdu.header.get("BUNIT", "")).lower() != "mjy/sr":
+            if u.Unit(hdu.header.get("BUNIT", "")) != u.MJy / u.sr:
                 raise ValueError("F480M calibration requires MJy/sr")
         err = sh["ERR"].data
-        rows, patches = measure_corrections(s.data, r.data, err, validate=validate)
+        rows, patches = measure_corrections(
+            s.data, r.data, err, validate=validate, terminal=terminal
+        )
         if model_path:
             with fits.open(model_path) as mh:
                 _check_grid(s, mh["SCI"])
@@ -264,8 +277,8 @@ def correct_mosaic(
             ]
         ).writeto(tmp)
     if model_path is not None:
-        _publish(model_path, model_path, rows, patches, +1, audit_id)
-    _publish(residual_path, output_path, rows, patches, -1, audit_id)
+        _publish(model_path, model_path, rows, patches, +1, audit_id, terminal)
+    _publish(residual_path, output_path, rows, patches, -1, audit_id, terminal)
     print(f"F480M adaptive: wrote {len(rows)} corrections to {output_path}", flush=True)
     return audit_path
 
@@ -295,7 +308,6 @@ def read_correction(product):
 def preserve_offaxis_seeds(fixed, control, stars, ww):
     """Keep original detections near a corrected primary with ordinary seed de-duplication."""
     from astropy.table import vstack
-    from astropy import units as u
 
     previous = control[np.asarray(control["seed_origin"]).astype(str) == "i2d"]
     keep = np.zeros(len(previous), dtype=bool)

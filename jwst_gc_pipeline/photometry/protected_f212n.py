@@ -6,6 +6,7 @@ import numpy as np
 from scipy.interpolate import RectBivariateSpline
 from scipy.linalg import cho_factor, cho_solve
 from scipy.special import eval_hermitenorm
+from scipy.spatial import cKDTree
 
 from .epsf_hybrid import epsf_core_filename, read_epsf_core
 from .psf_render import stamp_function
@@ -178,8 +179,85 @@ def _features(x, y, fit):
             .35 * np.sin(2*np.pi*fit['y']), .35 * np.cos(2*np.pi*fit['y'])]
 
 
+class BrightWingGrouper:
+    """Include seeds whose 5x5 fitting stamp intersects a bright primary's group.
+
+    A residual peak can start beyond the normal grouping distance, then move
+    inward up the unsubtracted primary wing during a single-source fit. Merge
+    whole existing groups, nearest first, without exceeding the configured cap.
+    """
+
+    def __init__(self, grouper, science, mask):
+        self.base = grouper
+        self.min_separation = grouper.min_separation
+        self.max_size = getattr(grouper, 'max_size', 0)
+        self.science = science
+        self.mask = mask
+
+    def __call__(self, x, y):
+        labels = np.asarray(self.base(x, y))
+        xy = np.column_stack((x, y)).astype(float)
+        if len(xy) < 2:
+            return labels
+        ix, iy = np.rint(xy).astype(int).T
+        height, width = self.science.shape
+        inside = np.flatnonzero((ix >= 1) & (ix < width-1) &
+                                (iy >= 1) & (iy < height-1))
+        px, py = ix[inside], iy[inside]
+        bright = inside[(self.science[py, px] >= 10500) & ~self.mask[py, px]]
+        if not len(bright):
+            return labels
+        tree = cKDTree(xy)
+        groups, ids, sizes = np.unique(labels, return_inverse=True, return_counts=True)
+        parents = np.arange(len(groups))
+        def root(i):
+            while parents[i] != i:
+                parents[i] = parents[parents[i]]
+                i = parents[i]
+            return i
+
+        # The corner of a 5x5 stamp is sqrt(2)*2 pixels from its seed.
+        radius = self.min_separation + np.hypot(2., 2.)
+        links = []
+        for i in bright:
+            px, py = ix[i], iy[i]
+            if self.science[py, px] < .75*np.nanmax(self.science[py-1:py+2, px-1:px+2]):
+                continue
+            for j in tree.query_ball_point(xy[i], radius):
+                if ids[i] != ids[j]:
+                    links.append((np.linalg.norm(xy[i]-xy[j]), ids[i], ids[j]))
+        for _, a, b in sorted(links):
+            a, b = root(a), root(b)
+            if a != b and (self.max_size <= 0 or sizes[a]+sizes[b] <= self.max_size):
+                parents[b] = a
+                sizes[a] += sizes[b]
+        leaders = np.array([root(i) for i in range(len(groups))])
+        return groups[leaders[ids]]
+
+
+def annulus_transfer_weight(residual, correction, error, mask):
+    """Upper 95% bound on the correction fraction estimated outside the core."""
+    good = ~mask & np.isfinite(residual + correction + error) & (error > 0)
+    outer = good & (NATIVE_R > 6) & (NATIVE_R <= 9)
+    ring = good & (NATIVE_R > 3) & (NATIVE_R <= 6)
+    if outer.sum() < 25 or ring.sum() < 35:
+        return 1.
+    b = residual[ring] - np.median(residual[outer])
+    # Differences of the separately estimated before/after pedestals account
+    # for small changes in the far PSF wing.
+    d = correction[ring] + np.median((residual-correction)[outer]) - np.median(residual[outer])
+    w = 1/error[ring]**2
+    information = np.sum(w*d*d)
+    if information <= 0:
+        return 1.
+    amplitude = np.sum(w*d*b)/information
+    error_scale = max(1., np.sqrt(np.sum(w*(b-np.clip(amplitude, 0, 1)*d)**2)/(len(d)-1)))
+    return float(np.clip(amplitude+1.645*error_scale/np.sqrt(information), 0, 1))
+
+
 def refine(table, scene, science, error, mask, psf_model, grid_dir, detector,
-           *, origin=(0, 0), psf_shape=(21, 21), update_catalog=True):
+           *, origin=(0, 0), psf_shape=(21, 21), update_catalog=True,
+           annulus_transfer=False):
     """Replace catalogued bright primaries inside r=10 in the rendered scene.
 
     Modelled neighbours are removed before fitting. Uncatalogued companions
@@ -189,6 +267,9 @@ def refine(table, scene, science, error, mask, psf_model, grid_dir, detector,
     A tapered transition retains production wings outside r=10.
     """
     grid = _empirical_grid(str(Path(grid_dir) / epsf_core_filename(detector, 'F212N')))
+    if update_catalog:
+        table.meta.update(PTMODE='annulus' if annulus_transfer else 'native',
+                          PTGRID=epsf_core_filename(detector, 'F212N'), PTNREF=0, PTNFIT=0)
     stamp = stamp_function(psf_model)
     height, width = science.shape
     half_y, half_x = np.asarray(psf_shape, int) // 2
@@ -236,6 +317,8 @@ def refine(table, scene, science, error, mask, psf_model, grid_dir, detector,
             protected = fit_protected(data, sig, valid, spline, fit)
             if np.hypot(ix+protected['x']-x, iy+protected['y']-y) <= 1.:
                 bright.append((row, ix, iy, old, protected))
+    if update_catalog:
+        table.meta['PTNREF'] = len(calibrators)
     if len(calibrators) < 6 or not bright:
         return 0
     bank = np.asarray(calibrators)
@@ -260,21 +343,39 @@ def refine(table, scene, science, error, mask, psf_model, grid_dir, detector,
             continue
         # A primary can move across its rounded stamp boundary. The correction
         # tapers to zero before the boundary so no neighboring wings are touched.
-        scene[iy-14:iy+15, ix-14:ix+15] += taper * (new-old)
+        region = np.s_[iy-14:iy+15, ix-14:ix+15]
+        correction = taper * (new-old)
+        weight = 1.
+        if annulus_transfer:
+            weight = annulus_transfer_weight(science[region]-scene[region],
+                                             correction, error[region], mask[region])
+            if weight == 0:
+                continue
+        scene[region] += weight * correction
         applied += 1
         if update_catalog:
             if 'protected_f212n' not in table.colnames:
                 table['protected_f212n'] = np.zeros(len(table), dtype=bool)
+                table['protected_weight'] = np.full(len(table), np.nan)
                 for k in ('protected_flux_err', 'protected_x_err', 'protected_y_err',
                           'protected_core_rms', 'protected_qfit', 'protected_cfit'):
                     table[k] = np.full(len(table), np.nan)
                 for k in ('x_fit', 'y_fit', 'flux_fit'):
                     table[k+'_before_protected'] = table[k].copy()
+            if weight < 1:
+                original_flux = (1-weight)*fluxes[row]
+                new_flux = weight*nflux
+                x = (xfit[row]*original_flux+x*new_flux)/(original_flux+new_flux)
+                y = (yfit[row]*original_flux+y*new_flux)/(original_flux+new_flux)
+                nflux = original_flux+new_flux
             table['x_fit'][row], table['y_fit'][row], table['flux_fit'][row] = x, y, nflux
+            table['protected_weight'][row] = weight
             table['protected_f212n'][row] = True
             table['protected_flux_err'][row] = nflux * fit.get('relative_flux_error', np.nan)
             table['protected_x_err'][row] = fit.get('x_error', np.nan)
             table['protected_y_err'][row] = fit.get('y_error', np.nan)
+    if update_catalog:
+        table.meta['PTNFIT'] = applied
     if update_catalog and applied:
         for row in np.flatnonzero(table['protected_f212n']):
             x, y = int(round(table['x_fit'][row])), int(round(table['y_fit'][row]))

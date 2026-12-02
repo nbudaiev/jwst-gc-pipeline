@@ -4277,6 +4277,8 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                 base = h['SCI'].data.astype(float)
                 protected_grid = (getattr(options, 'protected_f212n_grid_dir', None)
                                   if filtername.upper() == 'F212N' else None)
+                if filtername.upper() == 'F212N' and iteration_label == 'm7':
+                    protected_grid = protected_grid or getattr(options, 'terminal_f212n_grid_dir', None)
                 if audit_render or prediction_path or protected_grid:
                     frame_dq = np.array(h['DQ'].data)
                 if protected_grid:
@@ -4362,11 +4364,12 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                          'flux_fit': np.asarray(rf, dtype=float)})
             mc_model = _render_model_from_table(tbl, rg, base.shape, psf_shape)
             if protected_grid and len(tbl):
-                from .protected_f212n import refine
+                from jwst_gc_pipeline.photometry.protected_f212n import refine
                 nprotected = refine(
                     tbl, mc_model, base, frame_err, (frame_dq & 3) != 0,
                     rg, protected_grid, frame_detector, origin=(x0, y0),
-                    psf_shape=psf_shape, update_catalog=False)
+                    psf_shape=psf_shape, update_catalog=False,
+                    annulus_transfer=getattr(options, 'protected_f212n_annulus', False))
                 print(f"mergedcat {kind} {bn}: protected F212N fit for "
                       f"{nprotected} bright primaries", flush=True)
             # BRIGHT group = bright non-saturated rows + uncovered saturated stars.
@@ -4633,11 +4636,12 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                 written_model[kind], pipeline_dir, model_product,
                 crop_to_data=(_shared_wcs is None), output_wcs=_shared_wcs)
             print(f"mergedcat: wrote {kind} model i2d {mpath}", flush=True)
-        if (getattr(options, 'adaptive_f480m_residuals', False)
-                and filtername.upper() == 'F480M' and kind == 'basic'
-                and iteration_label in ('m3', 'm4', 'm5', 'm6', 'm7')):
+        terminal = getattr(options, 'terminal_f480m_cores', False) and iteration_label == 'm7'
+        iterative = (getattr(options, 'adaptive_f480m_residuals', False)
+                     and iteration_label in ('m3', 'm4', 'm5', 'm6', 'm7'))
+        if filtername.upper() == 'F480M' and kind == 'basic' and (iterative or terminal):
             from .adaptive_f480m import correct_mosaic
-            correct_mosaic(_data_i2d, outpaths[kind], model_path=mpath)
+            correct_mosaic(_data_i2d, outpaths[kind], model_path=mpath, terminal=terminal)
     return outpaths
 
 
@@ -6016,6 +6020,12 @@ def main(smoothing_scales={'f182m': 0.25, 'f187n':0.25, 'f212n':0.55,
                             '> 1.  Larger = fewer fork events but coarser '
                             'load-balance; ~100 is reasonable for nrca1-class '
                             'frames.'))
+    parser.add_option('--protected-f212n-annulus', default=False, action='store_true',
+                      help='When protected F212N fitting is active, limit its primary-model '
+                           'correction using independent 3–6 pixel annulus residuals.')
+    parser.add_option('--terminal-f212n-grid-dir', default=None,
+                      help='Refine unsaturated F212N cores only when rendering the '
+                           'final vetted m7 catalog. Supply the empirical core grid directory.')
     parser.add_option('--protected-f212n-grid-dir', default=None,
                       help='Apply native-frame, companion-protected bright F212N fits using '
                            'the empirical core FITS grids in this directory.')
@@ -6023,6 +6033,9 @@ def main(smoothing_scales={'f182m': 0.25, 'f187n':0.25, 'f212n':0.55,
                       help='For the merged m7 render: ECSV of independent NIRCam per-frame, per-row dx/dy/dlogflux '
                            'predictions, keyed to the SHA256 of the merged catalog. '
                            'Applies to ordinary unsaturated rows only. Default off.')
+    parser.add_option('--terminal-f480m-cores', default=False, action='store_true',
+                      help='Apply a three-pixel F480M bright-core update to the final m7 '
+                           'residual and model. Keeps the extraction/photometry unchanged.')
     parser.add_option('--adaptive-f480m-residuals', default=False, action='store_true',
                       help='Apply the F480M adaptive bright-star core model to the m3-m7 '
                            'merged-catalog residual mosaics used for subsequent detections.')
@@ -6098,6 +6111,8 @@ def main(smoothing_scales={'f182m': 0.25, 'f187n':0.25, 'f212n':0.55,
                             '--forced-fill-nbrsub (warns without it) '
                             '(#1284).'))
     (options, args) = parser.parse_args()
+    if options.terminal_f480m_cores and options.adaptive_f480m_residuals:
+        parser.error('--terminal-f480m-cores and --adaptive-f480m-residuals select different schedules')
 
     # The m8 dedup runs at the end of the m8 phase, inside a handler that logs
     # a failure and carries on; a malformed option would cost the dedup product

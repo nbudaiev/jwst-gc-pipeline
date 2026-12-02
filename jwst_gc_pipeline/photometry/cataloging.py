@@ -1677,8 +1677,11 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
     # Grouped fitting is the default (manual_group_fit_enabled): close sources
     # are fit jointly, so a pair member no longer absorbs its neighbour's wing.
     use_grouper = grouper if manual_group_fit_enabled(options) else None
+    if protected_detector is not None and label != 'm1' and use_grouper is not None:
+        from jwst_gc_pipeline.photometry.protected_f212n import BrightWingGrouper
+        use_grouper = BrightWingGrouper(use_grouper, data, mask)
     fit_maxiters = _grouped_fit_maxiters(use_grouper, init_params, options)
-    phot = _make_psfphotometry(
+    phot_kwargs = dict(
         finder=None,
         localbkg_estimator=LocalBackground(localbkg_inner, localbkg_outer),
         grouper=use_grouper,
@@ -1690,8 +1693,19 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
         progress_bar=False,
         **extra,
     )
-    result = phot(data, mask=mask, init_params=init_params,
-                  error=np.where(bad, 1e10, err))
+    phot = _make_psfphotometry(**phot_kwargs)
+    fit_error = np.where(bad, 1e10, err)
+    result = phot(data, mask=mask, init_params=init_params, error=fit_error)
+    if protected_detector is not None and use_grouper is not None:
+        from .mixed_sign_groups import refit_collapsed_groups
+        def fit_again(seeds):
+            return _make_psfphotometry(**phot_kwargs)(
+                data, mask=mask, init_params=seeds, error=fit_error)
+        removed = refit_collapsed_groups(phot, init_params, fit_again)
+        if removed:
+            print(f"[{label}] refitted co-fit groups after removing {removed} "
+                  f"nonpositive coincident components", flush=True)
+        result = phot.results
     _record_group_fit_meta(result, use_grouper, fit_maxiters)
     kif = _attach_keep_in_fit(result, init_params)
 
@@ -1701,6 +1715,8 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
     flux = np.asarray(result['flux_fit'], dtype=float)
     qfit = (np.asarray(result['qfit'], dtype=float)
             if 'qfit' in result.colnames else None)
+    if protected_detector is not None and qfit is not None:
+        qfit = np.where(flux > 0, qfit, np.inf)
     keep, n_disagree, owner = _dedup_close_sources(
         xy=np.column_stack([xfit, yfit]), flux=flux,
         min_sep_pix=1.0, quality=qfit, return_owner=True)
@@ -2116,14 +2132,15 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
         modsky = _list_keep_in_fit(phot, modsky, data.shape, label)
 
     if protected_detector is not None and len(phot.results):
-        from .protected_f212n import refine
+        from jwst_gc_pipeline.photometry.protected_f212n import refine
         invalid = np.asarray(mask, bool) | np.asarray(bad, bool)
         if dq is not None:
             invalid |= (np.asarray(dq, dtype=np.uint32) & 3) != 0
         nprotected = refine(
             phot.results, modsky, data, err, invalid, dao_psf_model,
             options.protected_f212n_grid_dir, protected_detector,
-            origin=protected_origin)
+            origin=protected_origin,
+            annulus_transfer=getattr(options, 'protected_f212n_annulus', False))
         print(f"[{label}] protected F212N fit for {nprotected} bright primaries",
               flush=True)
 
@@ -7096,7 +7113,7 @@ def _build_i2d_augmented_seed(detection_i2d_path, prev_vetted_path, filtername,
     fixed = _i2d_seed_table(detection_i2d_path, prev_vetted_path, filtername, **kwargs)
     if protect_adaptive and filtername.upper() == 'F480M':
         hdr = fits.getheader(detection_i2d_path, 0)
-        if hdr.get('ADAPTF48') and hdr.get('NADAPF48', 0):
+        if hdr.get('ADAPTF48') and hdr.get('NADAPF48', 0) and not hdr.get('ADAPTERM'):
             from jwst_gc_pipeline.photometry.adaptive_f480m import (
                 read_correction, preserve_offaxis_seeds)
             rows, patches = read_correction(detection_i2d_path)

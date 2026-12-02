@@ -26,7 +26,8 @@ def _image(path, data, offset=0):
     ).writeto(path)
 
 
-def test_render_pair_sums_to_original_and_records_all_updates(tmp_path):
+@pytest.mark.parametrize("terminal", [False, True])
+def test_render_pair_sums_to_original_and_records_all_updates(tmp_path, terminal):
     rng = np.random.default_rng(10678)
     residual = rng.normal(12, 0.2, (220, 290))
     model = np.zeros_like(residual)
@@ -48,6 +49,7 @@ def test_render_pair_sums_to_original_and_records_all_updates(tmp_path):
         output_path=output,
         model_path=tmp_path / "model.fits",
         validate=True,
+        terminal=terminal,
     )
     with (
         fits.open(audit) as ah,
@@ -56,6 +58,9 @@ def test_render_pair_sums_to_original_and_records_all_updates(tmp_path):
     ):
         rows, patches = ah["STARS"].data, ah["MODEL_ADD"].data
         assert len(rows) > 0
+        assert bool(rh[0].header["ADAPTERM"]) == terminal
+        if terminal:
+            assert not np.any(patches[:, RAD[6:15, 6:15] >= 3])
         assert len(rows) == len(patches) == rh[0].header["NADAPF48"]
         assert np.all(np.isfinite(rows["core_heldout"]))
         assert np.median(rows["core_after"]) < np.median(rows["core_before"])
