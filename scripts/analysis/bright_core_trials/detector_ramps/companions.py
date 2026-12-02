@@ -211,6 +211,8 @@ def main():
                 peak=a["peak"],
                 candidate=int(usable),
                 separation=sep,
+                dx=float(np.mean(detection, axis=0)[0]) if usable else np.nan,
+                dy=float(np.mean(detection, axis=0)[1]) if usable else np.nan,
                 flux_ratio=ratio,
                 m7_core=a["m7_core"],
                 one_core=a["same_sci_core"],
