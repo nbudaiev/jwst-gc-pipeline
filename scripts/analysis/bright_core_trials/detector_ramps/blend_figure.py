@@ -49,8 +49,7 @@ def main():
                     v,
                     origin="lower",
                     cmap="RdBu_r",
-                    vmin=-scale,
-                    vmax=scale,
+                    norm=AsinhNorm(linear_width=scale / 7, vmin=-scale, vmax=scale),
                     interpolation="nearest",
                 )
             if not i:
