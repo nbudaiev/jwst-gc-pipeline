@@ -4637,6 +4637,33 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                 crop_to_data=(_shared_wcs is None), output_wcs=_shared_wcs)
             print(f"mergedcat: wrote {kind} model i2d {mpath}", flush=True)
         terminal = getattr(options, 'terminal_f480m_cores', False) and iteration_label == 'm7'
+        if (final_merged and filtername.upper() == 'F212N' and kind == 'basic'
+                and getattr(options, 'cross_dither_f212n', False)):
+            from .cross_dither_f212n import write_cross_dither_products
+            if _shared_wcs is None:
+                raise ValueError('A final science mosaic and its output WCS are required for the cross-dither render')
+            terminal_frames = []
+            for original, result in zip(overlapping_frames, _frame_results):
+                if kind not in result:
+                    continue
+                detector = frame_identity(original, field=field)[3]
+                native_grid = render_grids(detector)
+                xoff, yoff = _cutout_origin(original, options)
+                xy = [(x-xoff, y-yoff) for x, y in native_grid.grid_xypos]
+                frame_grid = type(native_grid)(_NDData(
+                    np.asarray(native_grid.data),
+                    meta={'grid_xypos': xy, 'oversampling': native_grid.oversampling}))
+                frame_residual, frame_model = result[kind][:2]
+                terminal_frames.append((frame_residual, frame_model, frame_grid))
+            native_bright = []
+            for name in glob.glob(os.path.join(cut_bp, filtername, '*m7_daophot_basic_lblmerged.fits')):
+                fitted = Table.read(name)
+                if 'protected_f212n' in fitted.colnames:
+                    native_bright.extend(fitted['skycoord_centroid'][fitted['protected_f212n']])
+            write_cross_dither_products(
+                merged, _data_i2d, _shared_wcs, terminal_frames, psf_shape,
+                pipeline_dir, product_name, _resample_to_i2d, save_residual_datamodel,
+                include_model=write_model_i2d, native_bright=SkyCoord(native_bright) if native_bright else None)
         iterative = (getattr(options, 'adaptive_f480m_residuals', False)
                      and iteration_label in ('m3', 'm4', 'm5', 'm6', 'm7'))
         if filtername.upper() == 'F480M' and kind == 'basic' and (iterative or terminal):
@@ -6036,6 +6063,9 @@ def main(smoothing_scales={'f182m': 0.25, 'f187n':0.25, 'f212n':0.55,
                       help='For the merged m7 render: ECSV of independent NIRCam per-frame, per-row dx/dy/dlogflux '
                            'predictions, keyed to the SHA256 of the merged catalog. '
                            'Applies to ordinary unsaturated rows only. Default off.')
+    parser.add_option('--cross-dither-f212n', default=False, action='store_true',
+                      help='Also write a terminal F212N M7 residual and model using '
+                           'flux and centroid corrections from independent dithers.')
     parser.add_option('--terminal-f480m-cores', default=False, action='store_true',
                       help='Apply a three-pixel F480M bright-core update to the final m7 '
                            'residual and model. Keeps the extraction/photometry unchanged.')
