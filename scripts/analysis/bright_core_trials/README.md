@@ -45,3 +45,7 @@ Use `new_patches.py --partial-stamps` with a separate output directory to evalua
 `color_neighbors.py --data-dir "$MOSAICS" --out "$OUT/companions"` searches the higher-resolution F212N rendering for potential neighbors of F480M sources. It compares a free neighbor amplitude at the external position with the baseline protected fit. The end-to-end differential injection gives the comparison star a different shape and an external position error with a standard deviation of 0.15 mosaic pixels per axis.
 
 `paired_reductions.py` compares the adaptive mosaic fit, the detector model on the released science pixels, and a fixed equal-weight blend. It checks the m7 baseline numerically and scores only exactly coincident sources with complete native exposure context. See each runner's `--help` for input directories.
+
+## Native reconstruction and independent integration checks
+
+[Native fitting and per-pixel coverage checks](scene_native_notes.md) describes the cross-field experiment, the protected fit, and companion injections in individual exposures. [The o135 integration and ramp replay](detector_ramps/README.md) includes partial saturation, opposite-dither secondary-source detection, and integration swaps. Use `detector_ramps/export_stamps.py` to export a FITS cube with measured positions, original science, m7, alternate single-star fits, and the two-source fits.
