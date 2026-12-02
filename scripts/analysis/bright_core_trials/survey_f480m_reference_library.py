@@ -256,7 +256,7 @@ def figure(obs, output, rows, stamps):
     plt.close(fig)
 
 
-def match_cutout_evidence(obs, rows, evidence):
+def match_cutout_evidence(obs, rows, evidence, *, all_external=False):
     columns = (
         "cutout_match_arcsec",
         "cutout_five_to_one_gain_pct",
@@ -272,6 +272,15 @@ def match_cutout_evidence(obs, rows, evidence):
     stars = stars[stars["obs"] == "o" + obs]
     truth = Table.read(evidence["per_injection"])
     truth = truth[(truth["obs"] == "o" + obs) & truth["undetected_in_both"]]
+    variant = "frozen_all" if all_external else "external"
+    response = (
+        "frozen_all_terminal_change" if all_external else "extra_external_ref_response"
+    )
+    if (
+        f"leave_one_out_{variant}_gain" not in stars.colnames
+        or response not in truth.colnames
+    ):
+        return
     poses = SkyCoord(stars["ra"], stars["dec"], unit="deg")
     parents = SkyCoord(truth["parent_ra"], truth["parent_dec"], unit="deg")
     for row in rows:
@@ -284,15 +293,15 @@ def match_cutout_evidence(obs, rows, evidence):
             continue
         j = found[0]
         row["cutout_match_arcsec"] = dist[j]
-        row["cutout_five_to_one_gain_pct"] = stars["leave_one_out_external_gain"][j]
-        row["cutout_three_to_three_gain_pct"] = stars["three_and_three_external_gain"][
-            j
-        ]
+        row["cutout_five_to_one_gain_pct"] = stars[f"leave_one_out_{variant}_gain"][j]
+        row["cutout_three_to_three_gain_pct"] = stars[
+            f"three_and_three_{variant}_gain"
+        ][j]
         nearby = pos.separation(parents).arcsec <= 0.063
         row["cutout_companions_undetected_both"] = np.count_nonzero(nearby)
         if np.any(nearby):
             row["cutout_worst_additional_companion_loss_fraction"] = max(
-                0.0, -np.min(truth["extra_external_ref_response"][nearby])
+                0.0, -np.min(truth[response][nearby])
             )
 
 
@@ -305,7 +314,17 @@ def evidence_from(root):
         if not all(p.is_file() for p in (data, rows, injections)):
             continue
         evidence = json.loads(data.read_text())
+        alternate = folder / "terminal_external_strength.json"
+        fixed_results = {}
+        if alternate.is_file():
+            strengths = json.loads(alternate.read_text())
+            fixed_results = {
+                k: value
+                for k, value in strengths.items()
+                if k.startswith("frozen_all_")
+            }
         return {
+            "independent_fixed_bank_strengths": fixed_results,
             "scope": f"Independent six-dither B2/BLONG cutout extractions, {series}; these are validation cohorts separate from the full fields",
             "data": str(data),
             "per_star": str(rows),
@@ -326,7 +345,7 @@ def evidence_from(root):
     return {"scope": "No independent cutout validation products present"}
 
 
-def process(fields, output, evidence, open_native=None):
+def process(fields, output, evidence, open_native=None, *, sample_per_detector=0):
     inputs = []
     for obs in OBSERVATIONS:
         for arm, paths in fields[obs].items():
@@ -343,12 +362,14 @@ def process(fields, output, evidence, open_native=None):
                 inputs.append([str(path.resolve()), stat.st_size, stat.st_mtime_ns])
     fingerprint = {
         "source_files": inputs,
+        "frozen_reference_sample_per_detector": sample_per_detector,
         "code_sha256": {
             f.name: digest(f)
             for f in (
                 Path(__file__),
                 Path(library.__file__),
                 Path(__file__).with_name("bright_detector_support.py"),
+                Path(__file__).with_name("f480m_fixed_bank_sample.py"),
                 Path(local.__file__),
             )
         },
@@ -380,23 +401,39 @@ def process(fields, output, evidence, open_native=None):
                 if z != obs
             ]
             out = work / ("o" + obs)
-            provenance = library.apply_library(
-                field["science"],
-                field["residual"],
-                field["model"],
-                references,
-                out,
-                omit_unchanged=True,
-            )
-            rows, stamps = measurements(field, fields[obs]["baseline"], out, provenance)
+            if sample_per_detector:
+                from f480m_fixed_bank_sample import measure as measure_bank
+
+                out.mkdir()
+                rows, stamps, provenance = measure_bank(
+                    field, fields[obs]["baseline"], references, sample_per_detector
+                )
+            else:
+                provenance = library.apply_library(
+                    field["science"],
+                    field["residual"],
+                    field["model"],
+                    references,
+                    out,
+                    omit_unchanged=True,
+                )
+                rows, stamps = measurements(
+                    field, fields[obs]["baseline"], out, provenance
+                )
             provenance["native_detector_support"] = detector_support(
                 rows, stamps, field["science"], CORE, open_native
             )
-            match_cutout_evidence(obs, rows, evidence)
-            rows.write(out / "affected.ecsv", format="ascii.ecsv")
+            match_cutout_evidence(
+                obs, rows, evidence, all_external=bool(sample_per_detector)
+            )
+            rows.write(
+                out / ("sampled.ecsv" if sample_per_detector else "affected.ecsv"),
+                format="ascii.ecsv",
+            )
             if len(rows):
                 figure(obs, out / "before_after.png", rows, stamps)
-            provenance["affected_science_peaks"] = len(rows)
+            if not sample_per_detector:
+                provenance["affected_science_peaks"] = len(rows)
             gains = rows["gain_vs_fixed_pct"]
             provenance["vs_native_fixed"] = {
                 "gt_1pct_better": int(np.sum(gains > 1)),
@@ -435,7 +472,16 @@ def main(open_native=None):
     parser.add_argument(
         "--wait", action="store_true", help="Wait for all six arms, then run once"
     )
+    parser.add_argument(
+        "--external-sample",
+        type=int,
+        default=0,
+        metavar="PER_DETECTOR",
+        help="Evaluate a fixed other-pointing bank on up to this many bright stars per detector; write only tables and figures",
+    )
     args = parser.parse_args()
+    if args.external_sample < 0:
+        parser.error("--external-sample must be positive or zero")
     root = args.campaign.resolve()
     while True:
         fields, missing = read_campaign(root)
@@ -448,8 +494,31 @@ def main(open_native=None):
     if args.check_ready:
         print(json.dumps({"ready": True}))
         return 0
-    output = args.output or root / "survey_metrics/f480m-reference-library"
-    report = process(fields, output, evidence_from(root), open_native)
+    output = args.output or root / "survey_metrics" / (
+        "f480m-fixed-external-sample"
+        if args.external_sample
+        else "f480m-reference-library"
+    )
+    report = process(
+        fields,
+        output,
+        evidence_from(root),
+        open_native,
+        sample_per_detector=args.external_sample,
+    )
+    if args.external_sample:
+        print(
+            json.dumps(
+                {
+                    "output": str(output.resolve()),
+                    "fields": {
+                        obs: d["vs_native_fixed"] for obs, d in report["fields"].items()
+                    },
+                },
+                indent=2,
+            )
+        )
+        return 0
     print(
         json.dumps(
             {
