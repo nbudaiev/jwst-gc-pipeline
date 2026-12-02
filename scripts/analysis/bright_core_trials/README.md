@@ -1,0 +1,39 @@
+# Program 10678 bright-star subtraction trials
+
+These experiments compare the original F212N and F480M m7 residual mosaics to stellar refits in o068, o118 and o135. They also test detector-frame subtraction on real exposures. The default production reduction remains available. The scripts write separate experiment products.
+
+## Mosaics
+
+Supply the science and hybrid m7 residual mosaics in a directory named by `MOSAICS`. Each observation and filter needs the two product suffixes `-merged_i2d.fits` and `-merged_resbgsub_hybpsf_m7_daophot_basic_mergedcat_residual_i2d.fits`. Run these commands from this directory with NumPy, SciPy, Astropy, Pillow and Matplotlib installed.
+
+```sh
+python scene_run.py --data-dir "$MOSAICS" --output "$OUT/scenes"
+python scene_gallery.py "$OUT/scenes"
+python scene_patches.py --data-dir "$MOSAICS" --scenes "$OUT/scenes" --out "$OUT/patches"
+for band in F212N F480M; do
+    python new_patches.py --data-dir "$MOSAICS" --filter "$band" --out "$OUT/independent"
+done
+python blind_review.py "$OUT/independent"
+python population_summary.py "$OUT/independent"
+```
+
+The selection is deterministic. `scene_select.py` rebuilds the calibration and evaluation positions from the input FITS. The first cohort has 816 moderately isolated targets. The spatial validation uses eight new covered squares per observation and filter. It also includes modeled stars above the original peak ranges and stars with closer neighbors. None of its targets enters its reference library. The test omits unusable or missing cores and objects with little stellar model in the published subtraction.
+
+The image model estimates coherent residual patterns using other stars of similar rendered shape, pixel phase and brightness. A separate set of off-axis PSFs represents light that could belong to neighbors. Only the inferred primary correction is removed. The adaptive variant scales the correction using nested pixel holdouts. Each star has separate full-fit and held-out images. A whole-central-region exclusion and differential injections probe noise interpolation and close-companion loss. See [model comparisons and validation](scene_notes.md).
+
+Use the `ADAPT_ALL` extension for the experimental rendered image and `ADAPT_CV` for the predicted held-out pixels. The diagnostic images retain the sky. The tabulated RMS measures deviations about the same outer sky plane. `FOOTPRINT` in patch files identifies affected pixels. Gallery display scales are common to each before/after pair.
+
+## Independent exposures
+
+`fetch_cal.py` retrieves full public CAL files and verifies their metadata, file length and hashes. Set `GRIDS` to the detector core grid directory. The trials used NRCB2/F212N and NRCB5/F480M from the program ePSF archive at revision `7a09209`. The public B-long CAL filename uses `nrcblong`. An example for o068 follows.
+
+```sh
+python fetch_cal.py "$CAL"
+python dither_population.py extract --cal "$CAL" --grid "$GRIDS/epsf_core_nrcb2_f212n.fits" --out "$OUT/native" --obs 068 --det nrcb2
+python dither_population.py compare --cal "$CAL" --grid "$GRIDS/epsf_core_nrcb2_f212n.fits" --out "$OUT/native" --obs 068 --det nrcb2
+python dither_blends.py --grid "$GRIDS/epsf_core_nrcb2_f212n.fits" --out "$OUT/native" --obs 068 --det nrcb2
+```
+
+Repeat for o118 and o135, then use `dither_splits.py --filter F212N --grid "$GRIDS/epsf_core_nrcb2_f212n.fits" --out "$OUT/native"`. For F480M use `nrcblong` and `epsf_core_nrcb5_f480m.fits`. These trials use finite unsaturated cores, an independent calibration-star split, and at least three measured exposures per evaluation star. Whole-dither comparisons use flux and position from other dithers tied by the calibration stars. Per-frame flux and centroid fits are a separate diagnostic. The two-source trial returns both a primary-only residual and a joint scene residual. The split-dither trial fits each native exposure independently, aligns and averages the odd/even halves, then tests whether one half predicts the other. A sky-fixed companion also repeats, so a transfer of the entire residual is unsuitable for blind star subtraction.
+
+The pixel-phase and external catalog controls can be replayed through the original m7 builder and JWST ResampleStep using `replay_render.py --help`. The builder accepts an optional per-frame override and can write the stellar subtraction routing and flux audit. Store the experiment outputs and calibration assets outside the source tree.
