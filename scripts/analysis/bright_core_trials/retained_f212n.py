@@ -172,6 +172,22 @@ def capture(i2d, options, base, dest, pipeline, include_model=False):
     return dest
 
 
+def peer_inputs(records, fitted_paths, ledger_dir):
+    ordered_fits, ordered_raw = [], []
+    for entry in records:
+        original = Path(entry["frame"])
+        ordered_fits.append(fitted_paths[original.stem])
+        pair = [
+            Path(p) if Path(p).is_absolute() else ledger_dir / p for p in entry["raw"]
+        ]
+        if len(pair) != 2 or not all(p.is_file() for p in pair):
+            raise FileNotFoundError(
+                f"Restore the two ordinary raw M7 inputs named in the ledger: {pair}"
+            )
+        ordered_raw.append(pair)
+    return ordered_fits, ordered_raw
+
+
 def replay(
     manifest_path,
     options,
@@ -183,6 +199,7 @@ def replay(
     pipeline,
     flux_multiplier=1.0,
     robust_dithers=False,
+    method="crossdither",
 ):
     from astropy.coordinates import SkyCoord
     from astropy.table import Table
@@ -230,12 +247,16 @@ def replay(
             )
         )
     bright = []
+    fitted_paths = {}
     for ref in manifest["fitted_catalogs"]:
-        t = Table.read(checked(ref))
+        fitted = checked(ref)
+        t = Table.read(fitted)
+        key = Path(t.meta["FILENAME"]).name.split("_cutout_")[0].removesuffix(".fits")
+        fitted_paths[key] = fitted
         if "protected_f212n" in t.colnames:
             bright.extend(t["skycoord_centroid"][t["protected_f212n"]])
     name = mosaic.name.removesuffix("_i2d.fits")
-    write_cross_dither_products(
+    arguments = (
         Table.read(cat),
         str(science),
         str(grid),
@@ -245,11 +266,36 @@ def replay(
         name,
         pipeline._resample_to_i2d,
         pipeline.save_residual_datamodel,
-        include_model=include_model,
-        native_bright=SkyCoord(bright) if bright else None,
-        robust_dithers=robust_dithers,
-        flux_multiplier=flux_multiplier,
     )
+    bright = SkyCoord(bright) if bright else None
+    if method == "peer":
+        from jwst_gc_pipeline.photometry.peer_f212n import write_peer_products
+
+        inputs = json.loads(held_ledger.read_text())["frames"]
+        if len(inputs) != len(records):
+            raise ValueError(
+                "The retained native list and input ledger have different lengths"
+            )
+        for entry, saved in zip(inputs, records):
+            original = Path(entry["frame"])
+            if original.resolve() != Path(saved["frame"]).resolve():
+                raise ValueError(
+                    "Detector order in the retained archive differs from the input ledger"
+                )
+        fits_for_frame, raw_for_frame = peer_inputs(
+            inputs, fitted_paths, Path(ledger).parent
+        )
+        write_peer_products(
+            *arguments, include_model, bright, fits_for_frame, raw_for_frame
+        )
+    else:
+        write_cross_dither_products(
+            *arguments,
+            include_model=include_model,
+            native_bright=bright,
+            robust_dithers=robust_dithers,
+            flux_multiplier=flux_multiplier,
+        )
     return {
         "retained_manifest": str(manifest_path),
         "retained_manifest_sha256": digest(manifest_path),
@@ -260,4 +306,5 @@ def replay(
         "psf_model_sha256_verified": True,
         "flux_multiplier": flux_multiplier,
         "robust_dithers": bool(robust_dithers),
+        "method": method,
     }

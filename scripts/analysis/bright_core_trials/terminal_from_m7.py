@@ -10,6 +10,7 @@ import ast
 import hashlib
 import json
 import shutil
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -60,7 +61,15 @@ def main():
         action="store_true",
         help="Downweight an anomalous training dither using its stellar core RMS",
     )
+    p.add_argument(
+        "--method",
+        choices=("crossdither", "peer"),
+        default="crossdither",
+        help="Train a common target offset across dithers or a frame offset from other stars",
+    )
     a = p.parse_args()
+    if a.method == "peer" and (a.flux_multiplier != 1.0 or a.robust_dithers):
+        p.error("--method peer uses its own fixed calibration settings")
     if not 0.0 <= a.flux_multiplier <= 1.0:
         p.error("--flux-multiplier must be between zero and one")
     if (a.flux_multiplier != 1.0 or a.robust_dithers) and not a.reuse_rendered:
@@ -100,12 +109,13 @@ def main():
                 pipeline,
                 flux_multiplier=a.flux_multiplier,
                 robust_dithers=a.robust_dithers,
+                method=a.method,
             )
             (work / "crossdither_provenance.json").write_text(
                 json.dumps(result, indent=2) + "\n"
             )
-            expected = list(work.glob("*mergedcat_crossdither_*_i2d.fits"))
-            expected.extend(work.glob("*crossdither_offsets.ecsv"))
+            expected = list(work.glob(f"*mergedcat_{a.method}_*_i2d.fits"))
+            expected.extend(work.glob(f"*{a.method}_offsets.ecsv"))
             expected.append(work / "crossdither_provenance.json")
             if len(expected) != (3 if a.without_model else 4):
                 raise RuntimeError(
@@ -126,8 +136,23 @@ def main():
         scratch = Path(work)
         band = scratch / "F212N" / "pipeline"
         band.mkdir(parents=True)
+        fitted_paths = {}
         for fitted in source.parent.glob("*m7_daophot_basic_lblmerged.fits"):
             (band.parent / fitted.name).symlink_to(fitted)
+            if a.method == "peer":
+                original = Path(fits.getheader(fitted, 1)["FILENAME"]).name
+                fitted_paths[original.split("_cutout_")[0].removesuffix(".fits")] = (
+                    fitted
+                )
+        writer = None
+        if a.method == "peer":
+            from jwst_gc_pipeline.photometry.peer_f212n import write_peer_products
+            from retained_f212n import peer_inputs
+
+            native_fits, raw_pairs = peer_inputs(entries, fitted_paths, source)
+            writer = partial(
+                write_peer_products, fitted_paths=native_fits, raw_pairs=raw_pairs
+            )
         inputs = set(science)
         for e in entries:
             inputs.update(
@@ -161,6 +186,7 @@ def main():
             pupil="clear",
             satstar_label="m7",
             write_model_i2d=not a.without_model,
+            terminal_f212n_writer=writer,
         )
         original = list(source.glob("*m7_daophot_basic_mergedcat_residual_i2d.fits"))
         clean = list(band.glob("*m7_daophot_basic_mergedcat_residual_i2d.fits"))
@@ -195,6 +221,7 @@ def main():
                 "Check the original options, PSF grids and calibration context."
             )
         provenance = {
+            "method": a.method,
             "catalog": str(catalog),
             "catalog_sha256": hashlib.sha256(catalog.read_bytes()).hexdigest(),
             "perframe_ledger": str(ledger),
@@ -204,8 +231,8 @@ def main():
                 "max_abs_diff_mjysr": maximum,
             },
         }
-        products = list(band.glob("*mergedcat_crossdither_*_i2d.fits"))
-        products += list(band.glob("*crossdither_offsets.ecsv"))
+        products = list(band.glob(f"*mergedcat_{a.method}_*_i2d.fits"))
+        products += list(band.glob(f"*{a.method}_offsets.ecsv"))
         expected = 2 if a.without_model else 3
         if len(products) != expected:
             raise RuntimeError(

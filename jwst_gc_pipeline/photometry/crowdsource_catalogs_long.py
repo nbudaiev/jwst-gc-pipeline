@@ -4045,7 +4045,8 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                               overlapping_frames, iteration_label, kinds,
                               pupil='clear', psf_shape=(21, 21),
                               satstar_label=None, satstar_cover_thresh=10.0,
-                              write_model_i2d=True, perframe_record=None):
+                              write_model_i2d=True, perframe_record=None,
+                              terminal_f212n_writer=None):
     """Build residual i2d mosaics from the VETTED MERGED catalog (cutout path).
 
     The per-frame RAW residuals subtract every fitted source, including spurious
@@ -4674,7 +4675,8 @@ def build_mergedcat_residuals(cut_bp, basepath, merged_cat_path, filtername,
                 fitted = Table.read(name)
                 if 'protected_f212n' in fitted.colnames:
                     native_bright.extend(fitted['skycoord_centroid'][fitted['protected_f212n']])
-            write_cross_dither_products(
+            writer = terminal_f212n_writer or write_cross_dither_products
+            writer(
                 merged, _data_i2d, _shared_wcs, terminal_frames, psf_shape,
                 pipeline_dir, product_name, _resample_to_i2d, save_residual_datamodel,
                 include_model=write_model_i2d, native_bright=SkyCoord(native_bright) if native_bright else None)

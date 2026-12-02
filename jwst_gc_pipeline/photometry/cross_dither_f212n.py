@@ -349,6 +349,47 @@ def write_cross_dither_products(
             if targets
             else {}
         )
+    metadata = {
+        "method": "leave-one-exposure-out regularized flux and celestial centroid",
+        "science_peak_min_mjysr": float(min_peak),
+        "native_protected_rows_included": native_bright is not None,
+        "minimum_distinct_exposures": 4,
+        "flux_scale": flux_multiplier / 3.0,
+        "robust_dither_weights": bool(robust_dithers),
+        "centroid_damping_detector_px": 0.02,
+        "signed_nuisance_radii_output_px": [2.0, 3.0],
+    }
+    return render_updates(
+        catalog,
+        output_wcs,
+        frames,
+        shape,
+        pipeline_dir,
+        product_name,
+        resample,
+        save_model,
+        include_model,
+        corrections,
+        "crossdither",
+        metadata,
+    )
+
+
+def render_updates(
+    catalog,
+    output_wcs,
+    frames,
+    shape,
+    pipeline_dir,
+    product_name,
+    resample,
+    save_model,
+    include_model,
+    corrections,
+    token,
+    metadata,
+):
+    """Render the specified detector PSF shifts and keep ordinary products intact."""
     rows = []
     residuals = []
     models = []
@@ -406,7 +447,7 @@ def write_cross_dither_products(
         for name, paths in [("residual", residuals), ("model", models)]:
             if paths:
                 stem = product_name.replace(
-                    "mergedcat_residual", "mergedcat_crossdither_" + name
+                    "mergedcat_residual", f"mergedcat_{token}_{name}"
                 )
                 resample(
                     paths, pipeline_dir, stem, crop_to_data=False, output_wcs=output_wcs
@@ -416,20 +457,9 @@ def write_cross_dither_products(
         names=["frame", "catalog_row", "delta_flux_percent", "east_mas", "north_mas"],
         dtype=["U255", int, float, float, float],
     )
-    audit.meta.update(
-        {
-            "method": "leave-one-exposure-out regularized flux and celestial centroid",
-            "science_peak_min_mjysr": float(min_peak),
-            "native_protected_rows_included": native_bright is not None,
-            "minimum_distinct_exposures": 4,
-            "flux_scale": flux_multiplier / 3.0,
-            "robust_dither_weights": bool(robust_dithers),
-            "centroid_damping_detector_px": 0.02,
-            "signed_nuisance_radii_output_px": [2.0, 3.0],
-        }
-    )
+    audit.meta.update(metadata)
     audit.write(
-        Path(pipeline_dir) / (product_name + "_crossdither_offsets.ecsv"),
+        Path(pipeline_dir) / (product_name + f"_{token}_offsets.ecsv"),
         overwrite=True,
     )
     return len(audit)

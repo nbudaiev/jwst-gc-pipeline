@@ -2,6 +2,20 @@
 
 These experiments compare the original F212N and F480M m7 residual mosaics to stellar refits in o068, o118 and o135. They also test detector-frame subtraction on real exposures. The default production reduction remains available. The scripts write separate experiment products.
 
+## Reuse an extracted F212N field
+
+`terminal_from_m7.py` writes an additional final residual mosaic on the extraction's original JWST grid. The peer trial adjusts a bright star's native flux and position using other well-measured stars in the same exposure. It checks the existing fit in the central three pixels and skips saturated stars, close blends, and stars that already have an individualized native core.
+
+```sh
+python terminal_from_m7.py --method peer --base "$EXTRACTION" \
+    --catalog "$VETTED_M7" --ledger "$M7_INPUTS_JSON" --options "$M7_LOG" \
+    --reuse-rendered "$CAPTURE/manifest.json" --without-model --output "$EXTRA"
+```
+
+The capture wrapper `capture_f212n_m7.py` runs the standard extraction with `GC_F212N_CAPTURE` pointing to a fresh directory. At final cleanup it retains the native rendered residuals, fitted tables, mosaic, vetted catalog, output grid and input ledger. Keep the two original raw-fit residual and model files per detector available for checking the fitted component. The direct replay verifies the archive and PSFs, then performs one final drizzle. When a native capture is unavailable, omit `--reuse-rendered` to regenerate an ordinary render first and verify it against the archived mosaic. The offset audit gives each affected catalog row, detector exposure, multiplicative flux adjustment and angular displacement.
+
+The alternate `--method crossdither` fits the target from other exposures. Improvements seen only in a combined mosaic can depend on alternating residual signs. Inspect individual or split-exposure residuals and nearby-source recovery alongside the final mosaic for either trial.
+
 ## Mosaics
 
 Supply the science and hybrid m7 residual mosaics in a directory named by `MOSAICS`. Each observation and filter needs the two product suffixes `-merged_i2d.fits` and `-merged_resbgsub_hybpsf_m7_daophot_basic_mergedcat_residual_i2d.fits`. Run these commands from this directory with NumPy, SciPy, Astropy, Pillow and Matplotlib installed.
