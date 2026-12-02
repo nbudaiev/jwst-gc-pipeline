@@ -39,6 +39,8 @@ def main():
     base = args.base.absolute()
     cores = args.cores.resolve()
     for band, detectors in BANDS.items():
+        if args.band and band != args.band:
+            continue
         folder = base / band / "pipeline"
         expected = {
             f"jw10678{obs}001_02101_{n:05d}_{det}_{suffix}.fits"
