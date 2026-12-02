@@ -49,3 +49,5 @@ Use `new_patches.py --partial-stamps` with a separate output directory to evalua
 ## Native reconstruction and independent integration checks
 
 [Native fitting and per-pixel coverage checks](scene_native_notes.md) describes the cross-field experiment, the protected fit, and companion injections in individual exposures. [The o135 integration and ramp replay](detector_ramps/README.md) includes partial saturation, opposite-dither secondary-source detection, and integration swaps. Use `detector_ramps/export_stamps.py` to export a FITS cube with measured positions, original science, m7, alternate single-star fits, and the two-source fits.
+
+[Cross-observation F480M PSF references](f480m_reference_library.md) describes the terminal post-processing command, paired model and residual outputs, and validation on independent detector exposures.
