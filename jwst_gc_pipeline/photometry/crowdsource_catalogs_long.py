@@ -513,6 +513,8 @@ def _prepare_cutout_input(filename, basepath, filtername, options):
     from astropy.wcs import NoConvergence
     with fits.open(filename) as hdul:
         sci_ww = wcs.WCS(hdul['SCI'].header)
+        parent_xoff = int(hdul[0].header.get('PSFORGX', 0))
+        parent_yoff = int(hdul[0].header.get('PSFORGY', 0))
         center, size, _ = _parse_cutout_region(
             options.cutout_region, sci_ww,
             default_size_arcsec=float(getattr(options, 'cutout_size_arcsec', 5.0)))
@@ -575,6 +577,8 @@ def _prepare_cutout_input(filename, basepath, filtername, options):
     # DISPLAY the cutout ~0.3-0.5 px off from its own catalog.
     from jwst_gc_pipeline.reduction.fits_wcs_sync import sync_header_to_gwcs
     with fits.open(cutout_filename, mode='update') as h:
+        h[0].header['PSFORGX'] = (parent_xoff + x0, 'Detector PSF grid x at cutout pixel 0')
+        h[0].header['PSFORGY'] = (parent_yoff + y0, 'Detector PSF grid y at cutout pixel 0')
         sync_header_to_gwcs(h['SCI'].header, shifted, (ny_c, nx_c),
                             label=os.path.basename(cutout_filename))
         h.flush()
@@ -2139,7 +2143,17 @@ def load_or_make_satstar_catalog(filename, path_prefix, use_merged_psf_for_merge
     # set.
     psf_signature = _satstar_psf_signature(filename)
 
+    # The outer pipeline cutout may precede the centroid fitter's own crop.
+    # Old cutout catalogs put this origin at zero. Their models cannot match
+    # the detector PSF after the crop is regenerated at its actual location.
+    frame_header = fits.getheader(filename) if os.path.isfile(filename) else {}
+    grid_origin = tuple(int(frame_header.get(k, 0)) for k in ('PSFORGX', 'PSFORGY'))
+    if any(grid_origin) and fit_switch_signature is not None:
+        fit_switch_signature += f'|psforigin={grid_origin[0]},{grid_origin[1]}'
+
     def _cache_ok(tbl):
+        if tuple(int(tbl.meta.get(k, 0)) for k in ('PSFORGX', 'PSFORGY')) != grid_origin:
+            return False
         # The PSF check comes first: the legacy ``recovery_signature is None``
         # path below accepts every catalog, and must not accept one fitted with
         # a different PSF.  A consumer of the products (``adopt_existing``)

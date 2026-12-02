@@ -167,6 +167,11 @@ def _psf_provenance_detector(header):
     return stpsf_detector_name(header['DETECTOR'])
 
 
+def _science_cutout_psf(grid, header):
+    origin = int(header.get('PSFORGX', 0)), int(header.get('PSFORGY', 0))
+    return psf_in_cutout_coords(grid, *origin) if any(origin) else grid
+
+
 def get_psf(header, path_prefix='.', use_merged_psf_for_merged=False, fov_pixels=None):
     if header['INSTRUME'].lower() == 'nircam':
         psfgen = stpsf.NIRCam()
@@ -343,6 +348,9 @@ def get_psf(header, path_prefix='.', use_merged_psf_for_merged=False, fov_pixels
             big_grid, None if module == 'merged' else stpsf_detector_name(detector),
             filtername, program=header.get('PROGRAM'))
 
+    # This grid is subsequently re-originated around each saturation island.
+    # Compose the outer science crop with that inner fit-box origin.
+    big_grid = _science_cutout_psf(big_grid, header)
     return big_grid
 
 
@@ -4533,6 +4541,7 @@ def get_saturated_stars(fitsdata, path_prefix='/orange/adamginsburg/jwst/w51/psf
             big_grid_large = load_stpsf_grid(_lg_fn)
             if isinstance(big_grid_large, list):
                 big_grid_large = big_grid_large[0]
+            big_grid_large = _science_cutout_psf(big_grid_large, header)
 
     # WCS for ALL pixel->sky conversions below (sky_centroid, skycoord_fit, ...).
     # Read the frame's GWCS, never the PRIMARY header: ``header`` is

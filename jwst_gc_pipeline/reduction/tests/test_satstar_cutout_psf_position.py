@@ -70,6 +70,16 @@ def test_node_psfs_differ(grid):
     assert np.max(np.abs(det - cut)) > 0.1 * det.max()
 
 
+def test_nested_science_crop_uses_detector_psf(grid):
+    outer = ssf._science_cutout_psf(grid, {'PSFORGX': 43, 'PSFORGY': 87})
+    inner = ssf.psf_in_cutout_coords(outer, X0-43, Y0-87)
+    yy, xx = _cutout_pixels()
+    reference = grid.evaluate(xx+X0, yy+Y0, 1., X, Y)
+    np.testing.assert_allclose(inner.evaluate(xx, yy, 1., X-X0, Y-Y0),
+                               reference, rtol=1e-12, atol=1e-15)
+    assert ssf._science_cutout_psf(grid, {}) is grid
+
+
 def test_cutout_view_equals_detector_evaluation(grid):
     yy, xx = _cutout_pixels()
     det = grid.evaluate(xx + X0, yy + Y0, 1.0, X, Y)
