@@ -22,6 +22,13 @@ def main():
     parser.add_argument("cores", type=Path)
     parser.add_argument("--public-crfs", action="store_true")
     parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument(
+        "--band", choices=["F212N", "F480M"], help="Run a single-band work unit"
+    )
+    execution = parser.add_mutually_exclusive_group()
+    execution.add_argument("--per-frame-only", action="store_true")
+    execution.add_argument("--finalize-only", action="store_true")
+    parser.add_argument("--skip-if-done", action="store_true")
     parser.add_argument("--start-phase", choices=["m3", "m4", "m5", "m6", "m7"])
     parser.add_argument("--stop-after", choices=["m12", "m3", "m4", "m5", "m6", "m7"])
     args = parser.parse_args()
@@ -60,7 +67,7 @@ def main():
         "--target=gc-treasury",
         f"--field={obs}",
         "--each-exposure",
-        "--filternames=F212N,F480M",
+        f"--filternames={args.band or 'F212N,F480M'}",
         "--modules=merged",
         f"--each-suffix={suffix}",
         "--max-group-size=10",
@@ -82,6 +89,12 @@ def main():
         )
     if args.arm == "candidate":
         cmd.append("--protected-f212n-reference-seeds")
+    if args.per_frame_only:
+        cmd.append("--manual-skip-finalize")
+    if args.finalize_only:
+        cmd.append("--manual-finalize-only")
+    if args.skip_if_done:
+        cmd.append("--skip-if-done")
     if args.stop_after:
         cmd.append(f"--manual-stop-after-phase={args.stop_after}")
     if args.start_phase:
