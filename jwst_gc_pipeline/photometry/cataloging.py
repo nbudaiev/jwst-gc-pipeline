@@ -11984,7 +11984,6 @@ def run_manual_pipeline(options, modules, filternames, nvisits, proposal_id,
     # The merged-catalog MODEL i2d is a display-only 192-frame resample; only the
     # FINAL phase's is staged/read, so intermediate phases skip it by default
     # (--manual-keep-intermediate-model-i2d restores writing it every phase).
-    _final_phase = phases[-1] if phases else None
     _keep_all_model_i2d = getattr(options, 'manual_keep_intermediate_model_i2d', False)
     # ... and of the final phase's, only the merged module's is staged.
     _final_model_i2d_modules = final_phase_model_i2d_modules(
@@ -13006,7 +13005,7 @@ def run_manual_pipeline(options, modules, filternames, nvisits, proposal_id,
                         module, opts_phase, frame_cache.get((module, filt), []),
                         merge_label, ['basic'], pupil=pupil, satstar_label=phase,
                         write_model_i2d=(_keep_all_model_i2d
-                                         or (phase == _final_phase and
+                                         or (phase == orig_last_phase and
                                              module in _final_model_i2d_modules)),
                         perframe_record=_pf_record)
                     mc_i2d = outpaths.get('basic')

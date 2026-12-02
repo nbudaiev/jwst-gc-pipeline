@@ -51,7 +51,10 @@ def test_run_manual_pipeline_gates_the_model_i2d_by_module():
     src = ' '.join(inspect.getsource(cataloging.run_manual_pipeline).split())
     assert ("_final_model_i2d_modules = final_phase_model_i2d_modules( modules, "
             "getattr(options, 'manual_model_i2d_all_modules', False))") in src
-    assert ("write_model_i2d=(_keep_all_model_i2d or (phase == _final_phase and "
+    # A split run's --manual-stop-after-phase must preserve the same model
+    # products as a monolithic run going through the same configured phases.
+    assert src.index("orig_last_phase = phases[-1]") < src.index("phases = phases[:phases.index(stop_after) + 1]")
+    assert ("write_model_i2d=(_keep_all_model_i2d or (phase == orig_last_phase and "
             "module in _final_model_i2d_modules))") in src
 
 
