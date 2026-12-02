@@ -6020,6 +6020,9 @@ def main(smoothing_scales={'f182m': 0.25, 'f187n':0.25, 'f212n':0.55,
                             '> 1.  Larger = fewer fork events but coarser '
                             'load-balance; ~100 is reasonable for nrca1-class '
                             'frames.'))
+    parser.add_option('--protected-f212n-reference-seeds', default=False, action='store_true',
+                      help='For protected F212N fits, retain additional M2 wing detections '
+                           'from the ordinary M1 residual and fit them with the primary.')
     parser.add_option('--protected-f212n-annulus', default=False, action='store_true',
                       help='When protected F212N fitting is active, limit its primary-model '
                            'correction using independent 3–6 pixel annulus residuals.')

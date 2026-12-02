@@ -1679,7 +1679,11 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
     use_grouper = grouper if manual_group_fit_enabled(options) else None
     if protected_detector is not None and label != 'm1' and use_grouper is not None:
         from jwst_gc_pipeline.photometry.protected_f212n import BrightWingGrouper
-        use_grouper = BrightWingGrouper(use_grouper, data, mask)
+        reference_xy = None
+        if 'protected_reference_seed' in init_params.colnames:
+            ref = init_params[np.asarray(init_params['protected_reference_seed'], bool)]
+            reference_xy = np.column_stack((ref['x_init'], ref['y_init']))
+        use_grouper = BrightWingGrouper(use_grouper, data, mask, reference_xy)
     fit_maxiters = _grouped_fit_maxiters(use_grouper, init_params, options)
     phot_kwargs = dict(
         finder=None,
@@ -1707,6 +1711,11 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
                   f"nonpositive coincident components", flush=True)
         result = phot.results
     _record_group_fit_meta(result, use_grouper, fit_maxiters)
+    if 'protected_reference_seed' in init_params.colnames:
+        seed_ids = (np.asarray(init_params['id']) if 'id' in init_params.colnames
+                    else np.arange(1, len(init_params)+1))
+        reference_ids = seed_ids[np.asarray(init_params['protected_reference_seed'], bool)]
+        result['protected_reference_seed'] = np.isin(result['id'], reference_ids)
     kif = _attach_keep_in_fit(result, init_params)
 
     # --- post-fit dedup (1.0 px, qfit tiebreak) ---
@@ -2136,6 +2145,8 @@ def _manual_phot_pass(*, data, mask, err, bad, dao_psf_model, init_params,
         invalid = np.asarray(mask, bool) | np.asarray(bad, bool)
         if dq is not None:
             invalid |= (np.asarray(dq, dtype=np.uint32) & 3) != 0
+        if label == 'm1' and getattr(options, 'protected_f212n_reference_seeds', False):
+            phot.before_protected_model = modsky.copy()
         nprotected = refine(
             phot.results, modsky, data, err, invalid, dao_psf_model,
             options.protected_f212n_grid_dir, protected_detector,
@@ -5539,7 +5550,7 @@ def do_photometry_step_manual(options, filtername, module, detector, field, base
             sharplo=0.30, sharphi=1.40, dedup_min_sep_pix=0.5 * ctx.fwhm_pix,
             label='m1', apply_snr_filter=False, coarse_bg_box=coarse_bg_box,
             noise_floor_box=_nfloor_box, noise_floor_k=_nfloor_k)
-        res1, modsky1, _ = _pass(seed1, 'm1',
+        res1, modsky1, phot1 = _pass(seed1, 'm1',
                                  _nprom_m1 if _is_ext_nircam else None)
         saved1 = _save_manual_pass(ctx=ctx, result=res1, modsky=modsky1,
                                    options=options, iteration_label='m1',
@@ -5553,20 +5564,36 @@ def do_photometry_step_manual(options, filtername, module, detector, field, base
         # pixel within ~4 px: a synthetic star is missed at 1-4 px from one NaN
         # pixel and found at 5+ px.  Fill them the way `nan_replaced_data` was
         # filled (same kernel).
-        detection2 = replace_nans(
-            residual1, Gaussian2DKernel(x_stddev=ctx.fwhm_pix / 2.355))
-        seed2 = _build_manual_seed(
-            detection_image=detection2, nan_replaced_data=ctx.nan_replaced_data,
-            mask=ctx.mask, ww=ctx.ww, fwhm_pix=ctx.fwhm_pix,
-            satstar_table=ctx.satstar_table, prev_catalog=saved1,
-            local_snr_threshold=iter2_snr,
-            roundlo=resid_roundlo, roundhi=resid_roundhi,
-            sharplo=resid_sharplo, sharphi=resid_sharphi,
-            dedup_min_sep_pix=0.5 * ctx.fwhm_pix,
-            label='m2', struct_x=struct_x, struct_y=struct_y,
-            coarse_bg_box=coarse_bg_box,
-            noise_floor_box=_nfloor_box, noise_floor_k=_nfloor_k,
-            threshold_scale=detect_scale)
+        def residual_seeds(residual):
+            detection2 = replace_nans(
+                residual, Gaussian2DKernel(x_stddev=ctx.fwhm_pix / 2.355))
+            return _build_manual_seed(
+                detection_image=detection2, nan_replaced_data=ctx.nan_replaced_data,
+                mask=ctx.mask, ww=ctx.ww, fwhm_pix=ctx.fwhm_pix,
+                satstar_table=ctx.satstar_table, prev_catalog=saved1,
+                local_snr_threshold=iter2_snr,
+                roundlo=resid_roundlo, roundhi=resid_roundhi,
+                sharplo=resid_sharplo, sharphi=resid_sharphi,
+                dedup_min_sep_pix=0.5 * ctx.fwhm_pix,
+                label='m2', struct_x=struct_x, struct_y=struct_y,
+                coarse_bg_box=coarse_bg_box,
+                noise_floor_box=_nfloor_box, noise_floor_k=_nfloor_k,
+                threshold_scale=detect_scale)
+        seed2 = residual_seeds(residual1)
+        if (getattr(phot1, 'before_protected_model', None) is not None
+                and 'protected_f212n' in res1.colnames):
+            from jwst_gc_pipeline.photometry.protected_f212n import restore_reference_seeds
+            primaries = res1[np.asarray(res1['protected_f212n'], dtype=bool)]
+            if len(primaries):
+                reference = residual_seeds(base1 - phot1.before_protected_model)
+                prior_count = len(seed2)
+                seed2 = restore_reference_seeds(
+                    seed2, reference,
+                    np.column_stack((primaries['x_fit'], primaries['y_fit'])),
+                    .5 * ctx.fwhm_pix)
+                print(f"[m2] retained {len(seed2)-prior_count} reference-residual "
+                      "wing detections", flush=True)
+            del phot1.before_protected_model
         res2, modsky2, _ = _pass(seed2, 'm2',
                                  _nprom_m2 if _is_ext_nircam else None)
         _save_manual_pass(ctx=ctx, result=res2, modsky=modsky2, options=options,

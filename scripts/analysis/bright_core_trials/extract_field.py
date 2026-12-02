@@ -17,7 +17,7 @@ from field_inputs import BANDS, OBSERVATIONS
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("obs", choices=OBSERVATIONS)
-    parser.add_argument("arm", choices=["baseline", "fixed", "revised"])
+    parser.add_argument("arm", choices=["baseline", "fixed", "revised", "candidate"])
     parser.add_argument("base", type=Path)
     parser.add_argument("cores", type=Path)
     parser.add_argument("--public-crfs", action="store_true")
@@ -72,7 +72,7 @@ def main():
         cmd.extend(
             [f"--protected-f212n-grid-dir={cores}", "--adaptive-f480m-residuals"]
         )
-    if args.arm == "revised":
+    if args.arm in {"revised", "candidate"}:
         cmd.extend(
             [
                 f"--protected-f212n-grid-dir={cores}",
@@ -80,6 +80,8 @@ def main():
                 "--terminal-f480m-cores",
             ]
         )
+    if args.arm == "candidate":
+        cmd.append("--protected-f212n-reference-seeds")
     if args.stop_after:
         cmd.append(f"--manual-stop-after-phase={args.stop_after}")
     if args.start_phase:

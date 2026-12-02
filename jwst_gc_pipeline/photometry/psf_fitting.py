@@ -45,17 +45,52 @@ _LOCAL_BKG_KW = 'local_bkg_estimator' if _PHOTUTILS_GE_3 else 'localbkg_estimato
 _INCLUDE_LOCAL_BKG_KW = 'include_local_bkg' if _PHOTUTILS_GE_3 else 'include_localbkg'
 
 
+try:
+    from photutils.psf import _components as _psf_components
+except ImportError:  # older releases used ordinary compound group models
+    _psf_components = None
+_GLOBAL_FLAT_MODEL_CACHE = hasattr(_psf_components, '_FLAT_MODEL_CACHE')
+
+
+def _make_frame_group_model(fitter, sources):
+    """Build Photutils group models using only this frame's PSF."""
+    from photutils.psf._components import (
+        PSFFitter, _create_flat_model_class, _instantiate_flat_model)
+
+    n = len(sources)
+    if n == 1:
+        return PSFFitter.make_psf_model(fitter, sources)
+    classes = fitter._frame_group_classes
+    if n not in classes:
+        classes[n] = _create_flat_model_class(n, fitter.psf_model)
+    return _instantiate_flat_model(classes[n], sources, fitter.psf_model,
+                                   fitter.param_mapper, xy_bounds=fitter.xy_bounds)
+
+
+def _bind_frame_group_models(phot):
+    # Photutils 2.3 and 3.0 use a process-global cache keyed by group size and
+    # PSF class, with values closing over the detector grid and its cutout
+    # origin. Upstream PR 2384 removes this cache. Detect the affected code
+    # directly so development builds on either side of that fix work too.
+    if _GLOBAL_FLAT_MODEL_CACHE:
+        from types import MethodType
+
+        fitter = getattr(phot, '_psfphot', phot)._psf_fitter
+        fitter._frame_group_classes = {}
+        fitter.make_psf_model = MethodType(_make_frame_group_model, fitter)
+    return phot
+
+
 def _make_psfphotometry(*, localbkg_estimator, **kwargs):
-    """Construct a PSFPhotometry using whichever local-bkg kwarg the
-    installed photutils accepts."""
-    return PSFPhotometry(**{_LOCAL_BKG_KW: localbkg_estimator}, **kwargs)
+    """Construct PSFPhotometry with the installed background keyword and frame PSF."""
+    phot = PSFPhotometry(**{_LOCAL_BKG_KW: localbkg_estimator}, **kwargs)
+    return _bind_frame_group_models(phot)
 
 
 def _make_iterative_psfphotometry(*, localbkg_estimator, **kwargs):
-    """Construct an IterativePSFPhotometry using whichever local-bkg
-    kwarg the installed photutils accepts."""
-    return IterativePSFPhotometry(**{_LOCAL_BKG_KW: localbkg_estimator},
-                                  **kwargs)
+    """Construct IterativePSFPhotometry with the current frame's group PSF."""
+    phot = IterativePSFPhotometry(**{_LOCAL_BKG_KW: localbkg_estimator}, **kwargs)
+    return _bind_frame_group_models(phot)
 
 
 # ---------------------------------------------------------------------------
