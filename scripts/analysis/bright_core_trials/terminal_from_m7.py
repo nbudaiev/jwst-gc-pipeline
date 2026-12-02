@@ -43,7 +43,28 @@ def main():
     )
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--without-model", action="store_true")
+    p.add_argument(
+        "--reuse-rendered",
+        type=Path,
+        metavar="MANIFEST",
+        help="Use verified final detector renders retained by capture_f212n_m7.py",
+    )
+    p.add_argument(
+        "--flux-multiplier",
+        type=float,
+        default=1.0,
+        help="Fraction of the usual damped primary flux update, from 0 to 1",
+    )
+    p.add_argument(
+        "--robust-dithers",
+        action="store_true",
+        help="Downweight an anomalous training dither using its stellar core RMS",
+    )
     a = p.parse_args()
+    if not 0.0 <= a.flux_multiplier <= 1.0:
+        p.error("--flux-multiplier must be between zero and one")
+    if (a.flux_multiplier != 1.0 or a.robust_dithers) and not a.reuse_rendered:
+        p.error("--flux-multiplier requires a verified --reuse-rendered manifest")
     opts = SimpleNamespace(**_options(a.options))
     opts.cross_dither_f212n = True
     opts.mergedcat_render_audit = False
@@ -62,6 +83,41 @@ def main():
     ]
     if not entries:
         p.error("The M7 ledger contains no basic-PSF detector records")
+    if a.reuse_rendered:
+        from retained_f212n import replay
+
+        a.output.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=a.output, prefix=".terminal_f212n_") as d:
+            work = Path(d)
+            result = replay(
+                a.reuse_rendered,
+                opts,
+                a.base.resolve(),
+                catalog,
+                ledger,
+                work,
+                not a.without_model,
+                pipeline,
+                flux_multiplier=a.flux_multiplier,
+                robust_dithers=a.robust_dithers,
+            )
+            (work / "crossdither_provenance.json").write_text(
+                json.dumps(result, indent=2) + "\n"
+            )
+            expected = list(work.glob("*mergedcat_crossdither_*_i2d.fits"))
+            expected.extend(work.glob("*crossdither_offsets.ecsv"))
+            expected.append(work / "crossdither_provenance.json")
+            if len(expected) != (3 if a.without_model else 4):
+                raise RuntimeError(
+                    "Missing terminal products from the retained-render replay"
+                )
+            if any((a.output / f.name).exists() for f in expected):
+                raise FileExistsError(
+                    f"Choose a new output directory for the terminal products: {a.output}"
+                )
+            for file in expected:
+                file.replace(a.output / file.name)
+        return
     science = list(source.glob("*clear-f212n-merged_data_i2d.fits"))
     if len(science) != 1:
         p.error(f"Expected one final F212N science mosaic in {source}")

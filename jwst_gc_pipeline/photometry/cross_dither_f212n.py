@@ -258,7 +258,32 @@ def _observations(targets, catalog, frames, output_wcs, shape):
     return results
 
 
-def _corrections(targets, catalog, frames, output_wcs, shape):
+def _training_weights(visits, robust):
+    weights = np.asarray([visit.weight for visit in visits])
+    if not robust:
+        return weights
+    core = R <= 3
+    rms = []
+    for visit in visits:
+        values = _center(visit.layers[0])[core]
+        values = values[np.isfinite(values)]
+        rms.append(
+            np.sqrt(np.mean(values**2)) if len(values) >= 0.8 * core.sum() else np.nan
+        )
+    rms = np.asarray(rms)
+    finite = np.isfinite(rms)
+    if not finite.any():
+        return weights
+    typical = max(1.0, np.median(rms[finite]))
+    factor = np.ones(len(rms))
+    outlier = finite & (rms > 2.5 * typical)
+    factor[outlier] = (typical / rms[outlier]) ** 2
+    return weights * factor[:, None, None]
+
+
+def _corrections(
+    targets, catalog, frames, output_wcs, shape, flux_multiplier, robust_dithers
+):
     corrections = defaultdict(list)
     for start in range(0, len(targets), 128):
         records = _observations(
@@ -271,11 +296,12 @@ def _corrections(targets, catalog, frames, output_wcs, shape):
                 other = [o for o in visits if o.dither != v.dither]
                 # A sky location seen by two chips in one dither remains a
                 # single held-out exposure. The weights handle chip-edge overlap.
+                weights = _training_weights(other, robust_dithers)
                 projected = [
-                    _stack([o.layers[k] for o in other], [o.weight for o in other])
-                    for k in range(4)
+                    _stack([o.layers[k] for o in other], weights) for k in range(4)
                 ]
                 theta = fit_shared_offset(projected[0], projected[1:])
+                theta[0] *= flux_multiplier
                 if np.any(theta):
                     corrections[v.frame].append((row, v.position, v.flux, theta))
     return corrections
@@ -294,18 +320,34 @@ def write_cross_dither_products(
     include_model=True,
     min_peak=10500.0,
     native_bright=None,
+    flux_multiplier=1.0,
+    robust_dithers=False,
 ):
     """Create separately named residual/model mosaics from final native M7 renders.
 
     Each frame tuple contains its already rendered residual path, model path and
     detector-specific PSF grid in that image's coordinate system.
     """
+    if not 0.0 <= flux_multiplier <= 1.0:
+        raise ValueError(
+            "The cross-dither flux multiplier must be between zero and one"
+        )
     targets = select_sources(
         catalog, science_path, min_peak, native_bright=native_bright
     )
     with asdf.open(output_wcs) as a:
         corrections = (
-            _corrections(targets, catalog, frames, a["wcs"], shape) if targets else {}
+            _corrections(
+                targets,
+                catalog,
+                frames,
+                a["wcs"],
+                shape,
+                flux_multiplier,
+                robust_dithers,
+            )
+            if targets
+            else {}
         )
     rows = []
     residuals = []
@@ -380,7 +422,8 @@ def write_cross_dither_products(
             "science_peak_min_mjysr": float(min_peak),
             "native_protected_rows_included": native_bright is not None,
             "minimum_distinct_exposures": 4,
-            "flux_scale": 1.0 / 3.0,
+            "flux_scale": flux_multiplier / 3.0,
+            "robust_dither_weights": bool(robust_dithers),
             "centroid_damping_detector_px": 0.02,
             "signed_nuisance_radii_output_px": [2.0, 3.0],
         }
