@@ -25,10 +25,22 @@ if __name__ == "__main__":
         metavar=("SCIENCE", "RESIDUAL"),
         help="Independent F480M observation with the same plate scale and roll; repeat for more pointings",
     )
+    p.add_argument(
+        "--omit-unchanged",
+        action="store_true",
+        help="Write only the audit when the native images have no incremental pixel change",
+    )
     a = p.parse_args()
     print(
         json.dumps(
-            apply_library(a.science, a.residual, a.model, a.reference, a.output_dir),
+            apply_library(
+                a.science,
+                a.residual,
+                a.model,
+                a.reference,
+                a.output_dir,
+                omit_unchanged=a.omit_unchanged,
+            ),
             indent=2,
         )
     )

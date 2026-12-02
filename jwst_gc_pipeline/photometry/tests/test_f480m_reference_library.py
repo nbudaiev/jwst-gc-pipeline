@@ -147,3 +147,53 @@ def test_unverified_mosaic_primary_detector_abstains(tmp_path):
         del h["HDRTAB"]
         assert h[0].header["DETECTOR"] == "NRCBLONG"
         assert not Geometry.read(h).signature(90, 90)[0]
+
+
+def test_omit_unchanged_writes_only_audit(tmp_path):
+    target = images(tmp_path / "target", "001", 266.5, [(90, 90, 1200)])
+    reference = images(tmp_path / "ref", "002", 266.55, [(60, 60, 200)])
+    result = tmp_path / "result"
+    report = apply_library(*target, [reference[:2]], result, omit_unchanged=True)
+    assert (
+        report["bright_targets"]
+        == report["attempted"]
+        == report["reference_scans"]
+        == 1
+    )
+    assert report["matched_peer_trials"] == report["incremental_nonzero"] == 0
+    assert not report["published_mosaics"]
+    assert {f.name for f in result.iterdir()} == {
+        "reference_library.json",
+        "reference_trials.ecsv",
+    }
+    trials = Table.read(result / "reference_trials.ecsv")
+    assert trials["decision"].tolist() == ["insufficient matched peers"]
+
+
+def test_no_targets_skips_reference_scans(tmp_path):
+    target = images(tmp_path / "target", "001", 266.5, [(90, 90, 150)])
+    ref = images(tmp_path / "ref", "002", 266.55, [(90, 90, 150)])
+    result = tmp_path / "out"
+    report = apply_library(*target, [ref[:2]], result, omit_unchanged=True)
+    assert (
+        report["bright_targets"]
+        == report["attempted"]
+        == report["reference_scans"]
+        == 0
+    )
+    assert not report["published_mosaics"] and not list(result.glob("*.fits"))
+
+
+def test_incompatible_pointing_grid_abstains(tmp_path):
+    target = images(tmp_path / "target", "001", 266.5, [(90, 90, 1200)])
+    refs = images(tmp_path / "refs", "002", 266.55, [(90, 90, 200)])
+    for image in refs[:2]:
+        with fits.open(image, mode="update") as hd:
+            hd["SCI"].header["CDELT1"] *= 1.02
+    dest = tmp_path / "result"
+    report = apply_library(*target, [refs[:2]], dest, omit_unchanged=True)
+    assert (
+        report["reference_inventory"][0]["status"]
+        == "incompatible plate scale or orientation"
+    )
+    assert report["attempted"] == 1 and not report["published_mosaics"]

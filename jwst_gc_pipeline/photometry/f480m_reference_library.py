@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
@@ -169,6 +171,10 @@ def _validate_images(science, residual):
             raise ValueError("Reference-library renders require units of MJy/sr")
 
 
+class IncompatibleSamplingError(ValueError):
+    """The science and reference have different pixel scales or angular orientations."""
+
+
 def read_reference(science_path, residual_path, target_geometry):
     with fits.open(science_path) as science, fits.open(residual_path) as residual:
         _validate_images(science, residual)
@@ -178,7 +184,9 @@ def read_reference(science_path, residual_path, target_geometry):
                 "A reference observation also contributes to the target mosaic"
             )
         if not target_geometry.same_grid_sampling(geometry):
-            raise ValueError("Target and reference grid scales or orientations differ")
+            raise IncompatibleSamplingError(
+                "Target and reference grid scales or orientations differ"
+            )
         pre, _, _ = _preterminal(residual_path, residual)
         scene = local._scene_inputs(science["SCI"].data, pre, science["ERR"].data)
         if scene is None:
@@ -199,9 +207,33 @@ def read_reference(science_path, residual_path, target_geometry):
         )
 
 
+def _local_shortages(scene, existing_xy):
+    if scene is None:
+        return []
+    _, _, labels, donors, targets, _ = scene
+    existing_xy = set(existing_xy)
+    shortages = []
+    for i in targets:
+        x, y = labels[i, 2:4].astype(int)
+        if (x, y) in existing_xy:
+            continue
+        local_count = np.count_nonzero(
+            donors & ((abs(labels[:, 2] - x) > 64) | (abs(labels[:, 3] - y) > 64))
+        )
+        if local_count < _MINIMUM_PEERS:
+            shortages.append((i, x, y, local_count))
+    return shortages
+
+
 def external_corrections(science, residual, error, geometry, libraries, existing_xy=()):
     """Use unrelated pointings only for targets disqualified by the local donor count."""
     scene = local._scene_inputs(science, residual, error)
+    return _from_scene(
+        scene, _local_shortages(scene, existing_xy), error, geometry, libraries
+    )
+
+
+def _from_scene(scene, shortages, error, geometry, libraries):
     names = (
         "x",
         "y",
@@ -213,13 +245,19 @@ def external_corrections(science, residual, error, geometry, libraries, existing
     )
     attempts = Table(names=names, dtype=["i4", "i4", "U12", "i4", "i4", "f8", "U26"])
     rows, patches = [], []
-    if scene is None or not libraries:
+    if not shortages or not libraries:
+        for _, x, y, local_count in shortages:
+            detector, _ = geometry.signature(x, y)
+            reason = (
+                "insufficient matched peers" if detector else "mixed detector or roll"
+            )
+            attempts.add_row((x, y, detector, local_count, 0, np.nan, reason))
         return (
             Table(np.empty(0, dtype=local._DTYPE)),
             np.empty((0, 9, 9), "f4"),
             attempts,
         )
-    native_models, native_residuals, native_labels, donors, targets, crowds = scene
+    native_models, native_residuals, native_labels, _, _, crowds = scene
     models = np.concatenate([native_models, *(t.models for t in libraries)])
     residuals = np.concatenate([native_residuals, *(t.residuals for t in libraries)])
     labels = np.concatenate([native_labels, *(t.labels for t in libraries)])
@@ -237,18 +275,7 @@ def external_corrections(science, residual, error, geometry, libraries, existing
     left, right, _, _ = search_around_sky(sky, sky, distance_limit / 32)
     repeated = (left < right) & (det[left] == det[right])
     left, right = left[repeated], right[repeated]
-    existing_xy = set(existing_xy)
-    for i in targets:
-        x, y = native_labels[i, 2:4].astype(int)
-        local_n = np.sum(
-            donors
-            & (
-                (abs(native_labels[:, 2] - x) > 64)
-                | (abs(native_labels[:, 3] - y) > 64)
-            )
-        )
-        if local_n >= _MINIMUM_PEERS or (x, y) in existing_xy:
-            continue
+    for i, x, y, local_n in shortages:
         detector, angle = geometry.signature(x, y)
         eligible = (det == detector) & (
             abs(_angle_difference(roll, angle)) <= _ROLL_TOLERANCE_DEGREES
@@ -306,7 +333,26 @@ def external_corrections(science, residual, error, geometry, libraries, existing
     )
 
 
-def apply_library(science_path, residual_path, model_path, references, output_dir):
+def _private_copy(source, dest):
+    # clonefile on APFS preserves independent inodes, sharing untouched mosaic blocks.
+    if sys.platform == "darwin":
+        copied = subprocess.run(
+            ["/bin/cp", "-c", source, dest], capture_output=True, check=False
+        )
+        if copied.returncode == 0:
+            return
+    shutil.copyfile(source, dest)
+
+
+def apply_library(
+    science_path,
+    residual_path,
+    model_path,
+    references,
+    output_dir,
+    *,
+    omit_unchanged=False,
+):
     """Create a separate residual, inverse model, cumulative sparse correction and provenance."""
     science_path, residual_path, model_path, output_dir = map(
         Path, (science_path, residual_path, model_path, output_dir)
@@ -334,8 +380,6 @@ def apply_library(science_path, residual_path, model_path, references, output_di
                 "Target model and residual have different correction identifiers"
             )
         geometry = Geometry.read(sh)
-        banks = [read_reference(s, r, geometry) for s, r in references]
-        banks = [b for b in banks if b is not None]
         pre, prior_rows, prior_patches = _preterminal(residual_path, rh)
         already_local = prior_rows is not None
         if not already_local:
@@ -347,14 +391,30 @@ def apply_library(science_path, residual_path, model_path, references, output_di
             if local.threadpool_limits
             else nullcontext()
         ):
-            new, added, trials = external_corrections(
-                sh["SCI"].data,
-                pre,
-                sh["ERR"].data,
-                geometry,
-                banks,
-                zip(prior_rows["x"], prior_rows["y"]),
+            scene = local._scene_inputs(sh["SCI"].data, pre, sh["ERR"].data)
+            shortages = _local_shortages(scene, zip(prior_rows["x"], prior_rows["y"]))
+            banks, reference_inventory = [], []
+            for ref_science, ref_residual in references:
+                info = {"science": str(ref_science.resolve()), "donors": 0}
+                reference_inventory.append(info)
+                if not shortages:
+                    info["status"] = "no local shortages"
+                    continue
+                try:
+                    bank = read_reference(ref_science, ref_residual, geometry)
+                except IncompatibleSamplingError:
+                    info["status"] = "incompatible plate scale or orientation"
+                    continue
+                if bank is None:
+                    info["status"] = "no calibration stars"
+                    continue
+                banks.append(bank)
+                info["status"] = "read"
+                info["donors"] = len(bank.models)
+            new, added, trials = _from_scene(
+                scene, shortages, sh["ERR"].data, geometry, banks
             )
+            target_count = len(scene[4]) if scene is not None else 0
     rows = vstack([prior_rows, new])
     patches = np.concatenate([prior_patches, added])
     incremental_rows, incremental = (new, added) if already_local else (rows, patches)
@@ -365,9 +425,12 @@ def apply_library(science_path, residual_path, model_path, references, output_di
         dir=output_dir.parent, prefix=".f480m-library-"
     ) as td:
         temporary = Path(td)
-        for source, sign in ((residual_path, -1), (model_path, 1)):
+        changed = np.any(incremental != 0, axis=(1, 2))
+        publish = bool(np.any(changed)) or not omit_unchanged
+        trials.write(temporary / "reference_trials.ecsv", format="ascii.ecsv")
+        for source, sign in ((residual_path, -1), (model_path, 1)) if publish else ():
             path = temporary / source.name
-            shutil.copyfile(source, path)
+            _private_copy(source, path)
             with fits.open(path, mode="update") as hd:
                 local.add_to_render(
                     hd["SCI"].data, incremental_rows, incremental, sign=sign
@@ -384,22 +447,31 @@ def apply_library(science_path, residual_path, model_path, references, output_di
                 for hdu in (hd[0], hd["SCI"]):
                     if "CHECKSUM" in hdu.header or "DATASUM" in hdu.header:
                         hdu.add_checksum()
-        header = fits.PrimaryHDU()
-        header.header["ADAPID"] = audit_id
-        fits.HDUList(
-            [
-                header,
-                fits.BinTableHDU(rows, name="STARS"),
-                fits.ImageHDU(patches, name="MODEL_ADD"),
-                fits.BinTableHDU(trials, name="REFERENCE_TRIALS"),
-            ]
-        ).writeto(temporary / (residual_path.stem + "_adaptive_stars.fits"))
+        if publish:
+            header = fits.PrimaryHDU()
+            header.header["ADAPID"] = audit_id
+            fits.HDUList(
+                [
+                    header,
+                    fits.BinTableHDU(rows, name="STARS"),
+                    fits.ImageHDU(patches, name="MODEL_ADD"),
+                    fits.BinTableHDU(trials, name="REFERENCE_TRIALS"),
+                ]
+            ).writeto(temporary / (residual_path.stem + "_adaptive_stars.fits"))
         provenance = {
             "target": [
                 str(p.resolve()) for p in (science_path, residual_path, model_path)
             ],
             "references": [[str(s.resolve()), str(r.resolve())] for s, r in references],
+            "bright_targets": target_count,
             "local_stars": len(prior_rows),
+            "matched_peer_trials": int(
+                np.count_nonzero(trials["external_peers"] >= _MINIMUM_PEERS)
+            ),
+            "incremental_nonzero": int(np.count_nonzero(changed)),
+            "published_mosaics": publish,
+            "reference_scans": len(references) if shortages else 0,
+            "reference_inventory": reference_inventory,
             "external_stars": len(new),
             "attempted": len(trials),
         }
