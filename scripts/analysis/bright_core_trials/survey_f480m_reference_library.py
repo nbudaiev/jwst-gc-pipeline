@@ -14,6 +14,7 @@ from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
 from astropy.wcs import WCS
+from bright_detector_support import measure as detector_support
 from jwst_gc_pipeline.photometry import adaptive_f480m as local
 from jwst_gc_pipeline.photometry import f480m_reference_library as library
 from scipy.spatial import cKDTree
@@ -235,7 +236,11 @@ def figure(obs, output, rows, stamps):
             cmap="gray",
             origin="lower",
         )
-        axs[0].set_xlabel(f"({row['x']}, {row['y']})")
+        covered = row["core_pixels_unsaturated_in_3"]
+        annotation = f"({row['x']}, {row['y']})"
+        if covered >= 0:
+            annotation += f" · {covered}/29 unflagged"
+        axs[0].set_xlabel(annotation)
         limit = max(1, np.nanpercentile(abs(np.array(residuals)), 99))
         for ax, residual in zip(axs[1:], residuals):
             artist = ax.imshow(
@@ -321,7 +326,7 @@ def evidence_from(root):
     return {"scope": "No independent cutout validation products present"}
 
 
-def process(fields, output, evidence):
+def process(fields, output, evidence, open_native=None):
     inputs = []
     for obs in OBSERVATIONS:
         for arm, paths in fields[obs].items():
@@ -340,7 +345,12 @@ def process(fields, output, evidence):
         "source_files": inputs,
         "code_sha256": {
             f.name: digest(f)
-            for f in (Path(__file__), Path(library.__file__), Path(local.__file__))
+            for f in (
+                Path(__file__),
+                Path(library.__file__),
+                Path(__file__).with_name("bright_detector_support.py"),
+                Path(local.__file__),
+            )
         },
         "catalog_sha256": {
             f"o{obs}/{arm}": digest(fields[obs][arm]["catalog"])
@@ -379,6 +389,9 @@ def process(fields, output, evidence):
                 omit_unchanged=True,
             )
             rows, stamps = measurements(field, fields[obs]["baseline"], out, provenance)
+            provenance["native_detector_support"] = detector_support(
+                rows, stamps, field["science"], CORE, open_native
+            )
             match_cutout_evidence(obs, rows, evidence)
             rows.write(out / "affected.ecsv", format="ascii.ecsv")
             if len(rows):
@@ -406,7 +419,7 @@ def process(fields, output, evidence):
     return report
 
 
-def main():
+def main(open_native=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "campaign",
@@ -436,7 +449,7 @@ def main():
         print(json.dumps({"ready": True}))
         return 0
     output = args.output or root / "survey_metrics/f480m-reference-library"
-    report = process(fields, output, evidence_from(root))
+    report = process(fields, output, evidence_from(root), open_native)
     print(
         json.dumps(
             {
